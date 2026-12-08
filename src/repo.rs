@@ -515,6 +515,53 @@ fn require_master(state: &AppState) -> Result<(String, String), AppError> {
     Ok((master, token))
 }
 
+/// Validate a complete installation plan before starting it. Workers query the
+/// master's authenticated repository index, so only the packages actually
+/// installed are transferred and a stale/incomplete master repository produces
+/// one actionable error instead of a sequence of download 404 responses.
+pub async fn missing_packages(
+    state: &AppState,
+    tab: &str,
+    required: &[&str],
+) -> Result<Vec<String>, AppError> {
+    let index = if state.cluster.role == Role::Worker {
+        let (master, token) = require_master(state)?;
+        let url = format!("{master}/api/cluster/repo");
+        let (status, value) = crate::cluster::http::get_json(&url, &token)
+            .await
+            .map_err(|error| AppError::bad(format!("读取主节点软件仓库失败：{error:#}")))?;
+        if !status.is_success() {
+            return Err(AppError::bad(format!(
+                "读取主节点软件仓库失败 {status}: {value}"
+            )));
+        }
+        serde_json::from_value::<RepoIndex>(value)
+            .map_err(|error| AppError::bad(format!("解析主节点软件仓库失败：{error}")))?
+    } else {
+        let paths = state.paths.clone();
+        tokio::task::spawn_blocking(move || scan_index(&paths))
+            .await
+            .map_err(|error| AppError::internal(error.to_string()))?
+    };
+    let available = index
+        .tabs
+        .iter()
+        .find(|candidate| candidate.id == tab)
+        .map(|candidate| {
+            candidate
+                .packages
+                .iter()
+                .map(|package| package.name.as_str())
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+    Ok(required
+        .iter()
+        .filter(|package| !available.contains(**package))
+        .map(|package| (*package).to_string())
+        .collect())
+}
+
 async fn run_package_bytes(
     state: &AppState,
     bytes: &[u8],

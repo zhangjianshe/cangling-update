@@ -15,6 +15,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -301,6 +302,14 @@ pub async fn run_worker_init(
     }
     let mut packages = Vec::new();
     let mut ok = true;
+    let required = body
+        .software
+        .iter()
+        .filter(|package| package.as_str() != SWAP_STEP)
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let missing = repo::missing_packages(&state, repo::host_platform(), &required).await?;
+    let missing = missing.into_iter().collect::<HashSet<_>>();
     if !body.hostname.trim().is_empty() {
         match set_system_hostname(&body.hostname) {
             Ok(output) => packages.push(step_result(HOSTNAME_STEP, output, true)),
@@ -332,6 +341,23 @@ pub async fn run_worker_init(
                     ));
                 }
             }
+            continue;
+        }
+        if missing.contains(pkg) {
+            ok = false;
+            packages.push(repo::InstallResult {
+                package: pkg.clone(),
+                installer: String::new(),
+                stdout: String::new(),
+                stderr: format!(
+                    "主节点软件仓库缺少 {}/{}；请先在主节点同步安装资源",
+                    repo::host_platform(),
+                    pkg
+                ),
+                exit_code: None,
+                timed_out: false,
+                elapsed_ms: 0,
+            });
             continue;
         }
         let envs = vec![
@@ -486,6 +512,14 @@ fn build_steps(state: &AppState) -> Vec<InitStep> {
 async fn run_init_inner(state: &AppState, name: &str, k3s_data_dir: &str) -> Result<(), AppError> {
     let me = managed_master_name(state)?;
 
+    let required = MASTER_SOFTWARE
+        .iter()
+        .copied()
+        .filter(|package| *package != SWAP_STEP)
+        .collect::<Vec<_>>();
+    let missing = repo::missing_packages(state, repo::host_platform(), &required).await?;
+    let missing = missing.into_iter().collect::<HashSet<_>>();
+
     update_step(
         state,
         &me,
@@ -551,6 +585,22 @@ async fn run_init_inner(state: &AppState, name: &str, k3s_data_dir: &str) -> Res
                     return Err(error);
                 }
             }
+            continue;
+        }
+        if missing.contains(*pkg) {
+            update_step(
+                state,
+                &me,
+                "master",
+                pkg,
+                "failed",
+                format!(
+                    "主节点软件仓库缺少 {}/{}；请先同步安装资源后重试",
+                    repo::host_platform(),
+                    pkg
+                ),
+                0,
+            );
             continue;
         }
         let envs = vec![
@@ -1390,6 +1440,7 @@ fn bootstrap_worker_blocking(
     token: &str,
 ) -> Result<String, AppError> {
     let target = format!("{}@{}", host.username, host.host);
+    let known_hosts = state.paths.config_dir.join("ssh-known-hosts");
     let ssh_base = || {
         let mut command = Command::new("ssh");
         command.args([
@@ -1400,9 +1451,12 @@ fn bootstrap_worker_blocking(
             "-o",
             "ConnectTimeout=12",
             "-o",
-            "StrictHostKeyChecking=accept-new",
-            &target,
+            "StrictHostKeyChecking=yes",
         ]);
+        command
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+            .arg(&target);
         command
     };
     let arch_output = ssh_base()

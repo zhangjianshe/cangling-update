@@ -2494,7 +2494,7 @@
       const roleName = { standalone: "单机", master: "主节点", worker: "工作节点" }[st.role] || st.role;
       if (st.role === "standalone") {
         $("#main").innerHTML = `
-          <div class="title-row"><div><h2>主机节点</h2><div class="path">主机资产与远程终端</div></div><div class="row"><button type="button" class="btn" id="btn-host-trust">主机互信</button><button type="button" class="btn" id="btn-deploy-workers" ${st.role === "master" ? "" : 'disabled title="请在 master 主节点上部署工作节点"'}>部署工作节点</button><button type="button" class="btn primary" id="btn-add-host">＋ 添加主机</button></div></div>
+          <div class="title-row"><div><h2>主机节点</h2><div class="path">主机资产与远程终端</div></div><div class="row"><button type="button" class="btn" id="btn-host-trust">核验指纹并建立互信</button><button type="button" class="btn" id="btn-deploy-workers" ${st.role === "master" ? "" : 'disabled title="请在 master 主节点上部署工作节点"'}>部署工作节点</button><button type="button" class="btn primary" id="btn-add-host">＋ 添加主机</button></div></div>
           <div id="flash" hidden></div>
           <div class="card" id="cluster-overview-card">
             ${clusterOverviewHeader()}
@@ -2538,7 +2538,7 @@
       $("#main").innerHTML = `
         <div class="title-row">
           <div><h2>主机节点</h2><div class="path">本机角色：${roleName}${st.name ? " · " + esc(st.name) : ""}${st.master_url ? " · master " + esc(st.master_url) : ""}</div></div>
-          <div class="row"><button type="button" class="btn" id="btn-host-trust">主机互信</button><button type="button" class="btn" id="btn-deploy-workers" ${st.role === "master" ? "" : 'disabled title="请在 master 主节点上部署工作节点"'}>部署工作节点</button><button type="button" class="btn primary" id="btn-add-host">＋ 添加主机</button></div>
+          <div class="row"><button type="button" class="btn" id="btn-host-trust">核验指纹并建立互信</button><button type="button" class="btn" id="btn-deploy-workers" ${st.role === "master" ? "" : 'disabled title="请在 master 主节点上部署工作节点"'}>部署工作节点</button><button type="button" class="btn primary" id="btn-add-host">＋ 添加主机</button></div>
         </div>
         <div id="flash" hidden></div>
         <div class="card" id="cluster-overview-card">
@@ -2620,18 +2620,18 @@
         const poll = async () => {
           try {
             const current = await api("/api/jobs/" + encodeURIComponent(job.id));
-            if (button) button.textContent = current.done ? "主机互信" : `${current.message || "正在建立互信"} ${current.percent || 0}%`;
+            if (button) button.textContent = current.done ? "核验指纹并建立互信" : `${current.message || "正在建立互信"} ${current.percent || 0}%`;
             if (!current.done) { setTimeout(poll, 1000); return; }
             if (button) button.disabled = false;
             flash(current.error ? "err" : "ok", current.error || current.message || "主机互信已建立");
           } catch (error) {
-            if (button) { button.disabled = false; button.textContent = "主机互信"; }
+            if (button) { button.disabled = false; button.textContent = "核验指纹并建立互信"; }
             flash("err", error.message);
           }
         };
         poll();
       } catch (error) {
-        if (button) { button.disabled = false; button.textContent = "主机互信"; }
+        if (button) { button.disabled = false; button.textContent = "核验指纹并建立互信"; }
         flash("err", error.message);
       }
     }
@@ -3090,7 +3090,7 @@
         </div>
         <div class="field"><label>SSH 密码</label><input id="host-password" type="password" autocomplete="new-password" placeholder="${host && host.password_set ? "已保存；留空则不修改" : "可留空，使用 SSH 密钥"}" /></div>
         ${host && host.password_set ? `<label class="check"><input id="host-clear-password" type="checkbox" /> 清除已保存的密码，改用 SSH 密钥</label>` : ""}
-        <p class="hint hint-soft">密码加密保存在本机数据库中。首次 SSH 连接会自动记录主机指纹；指纹变化时连接将被拒绝。</p>
+        <p class="hint hint-soft">密码加密保存在本机数据库中。虚拟机重装或指纹变化后，请点击“核验指纹并建立互信”；旧指纹会自动备份后替换。</p>
         <div id="host-form-flash" hidden></div>
       </div>`;
       $("#dialog").hidden = false;

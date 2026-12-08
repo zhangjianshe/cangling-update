@@ -15,6 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path as FsPath;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -104,6 +105,8 @@ fn establish_trust<F>(
 where
     F: FnMut(&str, u64),
 {
+    progress("正在重新核验并刷新 SSH 主机指纹…", 0);
+    refresh_known_hosts(hosts, known_hosts)?;
     let trusted_sources = hosts
         .iter()
         .filter_map(|host| IpAddr::from_str(host.host.trim()).ok())
@@ -172,7 +175,9 @@ head -n 1 "$HOME/.ssh/id_ed25519.pub"
         }
         for peer in hosts.iter().filter(|peer| !peer.host.is_empty()) {
             script.push_str(&format!(
-                "ssh-keyscan -T 8 -p {} {} >> \"$HOME/.ssh/known_hosts\" 2>/dev/null\n",
+                "ssh-keygen -q -f \"$HOME/.ssh/known_hosts\" -R {} >/dev/null 2>&1 || true\nssh-keygen -q -f \"$HOME/.ssh/known_hosts\" -R {} >/dev/null 2>&1 || true\nssh-keyscan -T 8 -p {} {} >> \"$HOME/.ssh/known_hosts\" 2>/dev/null\n",
+                shell_quote(&peer.host),
+                shell_quote(&format!("[{}]:{}", peer.host, peer.port)),
                 peer.port,
                 shell_quote(&peer.host),
             ));
@@ -194,6 +199,75 @@ head -n 1 "$HOME/.ssh/id_ed25519.pub"
         run_host_script(host, known_hosts, config_dir, &script)?;
     }
     Ok(hosts.len())
+}
+
+/// Refresh the application-owned host key database as one atomic operation.
+/// This function is only called by the explicit "主机互信" action. The old
+/// database is timestamped before replacement so an operator can audit or
+/// restore it after a VM reinstall changes all host keys.
+fn refresh_known_hosts(hosts: &[TrustHost], path: &FsPath) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let current = std::fs::read_to_string(path).unwrap_or_default();
+    let managed = hosts
+        .iter()
+        .flat_map(|host| [host.host.clone(), format!("[{}]:{}", host.host, host.port)])
+        .collect::<std::collections::HashSet<_>>();
+    let mut output = String::new();
+    for line in current.lines() {
+        let names = line.split_whitespace().next().unwrap_or_default();
+        if !names.split(',').any(|name| managed.contains(name)) {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    for host in hosts.iter().filter(|host| !host.local) {
+        let scan = Command::new("ssh-keyscan")
+            .args(["-T", "8", "-p", &host.port.to_string(), &host.host])
+            .output()
+            .map_err(|error| {
+                AppError::internal(format!("无法扫描 {} 的 SSH 指纹：{error}", host.name))
+            })?;
+        let lines = String::from_utf8_lossy(&scan.stdout);
+        let mut count = 0;
+        for line in lines
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.len() < 3 || !fields[1].starts_with("ssh-") {
+                continue;
+            }
+            let marker = if host.port == 22 {
+                host.host.clone()
+            } else {
+                format!("[{}]:{}", host.host, host.port)
+            };
+            output.push_str(&format!("{marker} {} {}\n", fields[1], fields[2]));
+            count += 1;
+        }
+        if count == 0 {
+            return Err(AppError::internal(format!(
+                "未能读取 {} ({}:{}) 的 SSH 主机公钥：{}",
+                host.name,
+                host.host,
+                host.port,
+                String::from_utf8_lossy(&scan.stderr).trim()
+            )));
+        }
+    }
+    if path.exists() {
+        let backup =
+            path.with_extension(format!("bak-{}", chrono::Utc::now().format("%Y%m%d%H%M%S")));
+        std::fs::copy(path, backup)?;
+    }
+    let temp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    std::fs::write(&temp, output)?;
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(temp, path)?;
+    Ok(())
 }
 
 fn run_host_script(
@@ -218,7 +292,7 @@ fn run_host_script(
             "-o",
             "ConnectTimeout=12",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            "StrictHostKeyChecking=yes",
             "-o",
             &format!("UserKnownHostsFile={}", known_hosts.display()),
             "-o",
@@ -582,7 +656,7 @@ async fn terminal(
         "-o".to_string(),
         "ServerAliveCountMax=3".to_string(),
         "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
         "-o".to_string(),
         format!("UserKnownHostsFile={}", known_hosts.display()),
         "-o".to_string(),
