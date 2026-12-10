@@ -634,7 +634,7 @@ pub fn workers(state: &AppState) -> Result<Vec<(String, String, bool)>, AppError
     Ok(workers)
 }
 
-fn list_cluster_nodes(conn: &Connection) -> rusqlite::Result<Vec<ClusterNode>> {
+pub(crate) fn list_cluster_nodes(conn: &Connection) -> rusqlite::Result<Vec<ClusterNode>> {
     dedupe_nodes(conn)?;
     let mut stmt = conn.prepare(
         "SELECT id, name, addr, version, role, info_json, registered_at, last_seen

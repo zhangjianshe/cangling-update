@@ -171,6 +171,24 @@ curl -s 'http://localhost:5400/hostinfo?color=0'   # 无颜色
 
 控制台“镜像”模块默认读取 `/opt/cangling/images` 中的 `.tar`、`.tar.gz` 和 `.tgz`，也可在页面或启动参数中指定其它绝对目录。主节点通过流式传输把所选镜像包发送到在线节点，并执行 `k3s ctr images import`；各节点需已安装 k3s，服务进程需有权读取目录和访问 k3s/containerd。
 
+#### 外部程序打包和分发镜像
+
+在主节点的服务环境中设置 `CANGLING_IMAGE_API_TOKEN`。这些接口使用 `Authorization: Bearer <集成令牌>`。主节点用 `CANGLING_IMAGE_TAR_ROOT` 指定镜像包目录，默认是 `/opt/cangling/image-exports`。镜像包目录应位于自动导入监控目录之外。参与远程导出和导入的工作节点需要运行支持这些接口的版本。
+
+| 方法和路径 | 请求 |
+| --- | --- |
+| `POST /api/v1/images/export` | `{"images":["registry.example/broker:1.4.0","registry.example/map:2.3.1"],"tar_path":"/opt/cangling/image-exports/release.tar"}` |
+| `POST /api/v1/images/distribute` | `{"tar_path":"/opt/cangling/image-exports/release.tar","targets":{"mode":"all"}}` |
+| `GET /api/v1/jobs/{job_id}` | 使用同一个集成令牌查询任务 |
+
+打包可传 `source_node_id` 指定已登记的工作节点，默认从主节点导出。省略 `platforms` 时使用源节点平台。显式指定平台时使用 `["linux/amd64"]`、`["linux/arm64"]` 或两者。导出先检查源节点的本地镜像和各平台的完整内容，仅拉取缺失的镜像或平台，再生成一个多镜像 TAR。Harbor 认证复用源节点 `/etc/rancher/k3s/registries.yaml` 的对应仓库配置，证书和镜像站复用 K3s 生成的 containerd `certs.d`。集成令牌仅用于 API 认证。
+
+两个 POST 都需要 `Idempotency-Key`。首次提交返回 HTTP 202 和 `status_url`。查询结果的 `status` 为 `succeeded`、`partial_success` 或 `failed` 时任务结束。打包成功后，将返回的 `tar_path` 传给分发接口。分发也可用 `"targets":{"mode":"selected","node_ids":["<节点 ID>"]}` 指定目标。分发详情包含逐节点状态和传输字节数。
+
+请求超时后，以同一幂等键和相同参数重试。补发失败节点时沿用原 TAR 路径，使用新幂等键并选择需要补发的节点。主节点重启会保留任务结果，并将尚未完成的操作标记为中断。损坏的任务记录会单独标记为恢复失败。
+
+工作节点使用 `--images-dir` 对应目录下的 `.image-api-staging` 暂存导出和下载的 TAR。同一节点的镜像写入按顺序执行，其他节点的传输和导入可以继续。
+
 主节点在程序目录下同时保存两份升级二进制（x86_64 与 ARM64 工作节点各用各的）：
 
 ```text

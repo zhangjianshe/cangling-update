@@ -422,6 +422,9 @@ async fn main() -> anyhow::Result<()> {
         cluster_cfg.clone(),
         cli.images_dir,
     );
+    if let Err(error) = images::recover_image_api_jobs(&state) {
+        tracing::warn!(%error, "启动时无法恢复镜像 API 任务");
+    }
     let app = api::router(state.clone());
 
     tokio::spawn(dbbackup::scheduler(state.clone()));
