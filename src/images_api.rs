@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
-use std::path::{Component, Path as FsPath, PathBuf};
+use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
@@ -480,66 +480,26 @@ fn path_error(message: &str) -> ApiError {
     ApiError::bad("INVALID_TAR_PATH", message)
 }
 
-fn tar_path(state: &AppState, path: &FsPath, create_parents: bool) -> Result<PathBuf, ApiError> {
-    let configured = std::env::var_os("CANGLING_IMAGE_TAR_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/opt/cangling/image-exports"));
-    if !configured.is_absolute()
-        || configured.parent().is_none()
-        || path.to_str().is_none()
-        || path.extension().and_then(|ext| ext.to_str()) != Some("tar")
-        || !path.is_absolute()
-        || path.components().any(|part| part == Component::ParentDir)
-    {
-        return Err(path_error("请提供镜像包目录内的 .tar 绝对路径"));
+fn tar_path(path: &FsPath, create_parents: bool) -> Result<PathBuf, ApiError> {
+    if !path.is_absolute() || path.extension().and_then(|ext| ext.to_str()) != Some("tar") {
+        return Err(path_error("请提供主节点上的 .tar 绝对路径"));
     }
-    if create_parents {
-        fs::create_dir_all(&configured)?;
-    }
-    let root = configured
-        .canonicalize()
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => ApiError::missing("TAR_NOT_FOUND", "镜像包目录不存在"),
-            _ => error.into(),
-        })?;
-    let monitored = state
-        .images_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state.images_dir.clone());
-    if root.parent().is_none() {
-        return Err(path_error("镜像包目录不能是文件系统根目录"));
-    }
-    let relative = path
-        .strip_prefix(&configured)
-        .or_else(|_| path.strip_prefix(&root))
-        .map_err(|_| path_error("TAR 必须位于配置的镜像包目录内"))?;
-    if root.join(relative).starts_with(monitored) {
-        return Err(path_error("TAR 路径必须位于自动部署监控目录之外"));
-    }
-    let mut resolved = root;
-    let name = relative
+    let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.chars().any(char::is_control))
         .ok_or_else(|| path_error("TAR 文件名无效"))?;
-    for part in relative.parent().unwrap_or(FsPath::new("")).components() {
-        let Component::Normal(part) = part else {
-            return Err(path_error("TAR 路径无效"));
-        };
-        resolved.push(part);
-        match fs::symlink_metadata(&resolved) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(path_error("TAR 路径必须使用普通目录")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && create_parents => {
-                fs::create_dir(&resolved)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(ApiError::missing("TAR_NOT_FOUND", "镜像 TAR 不存在"));
-            }
-            Err(error) => return Err(error.into()),
-        }
+    let directory = path.parent().ok_or_else(|| path_error("TAR 路径无效"))?;
+    if create_parents {
+        fs::create_dir_all(directory)?;
     }
-    resolved.push(name);
+    let resolved = directory
+        .canonicalize()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => ApiError::missing("TAR_NOT_FOUND", "镜像包目录不存在"),
+            _ => error.into(),
+        })?
+        .join(name);
     if resolved.to_str().is_none() {
         return Err(path_error("TAR 路径须为 UTF-8"));
     }
@@ -644,7 +604,7 @@ pub(super) async fn submit_export(
             platforms,
         };
         validate_export(&images).map_err(|error| ApiError::bad("INVALID_REQUEST", error))?;
-        let path = tar_path(&state, &request.tar_path, true)?;
+        let path = tar_path(&request.tar_path, true)?;
         if active_export(&connection, &path)? || fs::symlink_metadata(&path).is_ok() {
             return Err(ApiError::conflict(
                 "TAR_ALREADY_EXISTS",
@@ -727,7 +687,7 @@ pub(super) async fn submit_distribution(
         if let Some(job) = replay(&connection, "distribute", &key, &fingerprint)? {
             return Ok(submit_response(job));
         }
-        let path = tar_path(&state, &request.tar_path, false)?;
+        let path = tar_path(&request.tar_path, false)?;
         if active_export(&connection, &path)? {
             return Err(ApiError::conflict("TAR_NOT_READY", "镜像 TAR 正在打包"));
         }
@@ -869,7 +829,7 @@ async fn export_to_path(
         image_count: images.images.len(),
     });
     phase(state, job, "publishing")?;
-    tokio::fs::hard_link(temporary, &job.tar_path)
+    super::publish_image_api_archive(state, temporary, &job.tar_path)
         .await
         .map_err(|error| {
             let code = if error.kind() == io::ErrorKind::AlreadyExists {
@@ -1075,7 +1035,7 @@ async fn distribute_bundle(
 ) -> Result<(), Failure> {
     job.status = Status::Running;
     phase(state, job, "verifying")?;
-    let path = tar_path(state, &job.tar_path, false).map_err(|error| error.1)?;
+    let path = tar_path(&job.tar_path, false).map_err(|error| error.1)?;
     regular_tar(&path).map_err(|error| error.1)?;
     let bundle = read_bundle(&path).await?;
     phase(state, job, "distributing")?;
@@ -1246,7 +1206,7 @@ async fn distribution_archive(
     let job = find_job(&state, id)?
         .filter(|job| job.operation == "distribute" && job.status == Status::Running)
         .ok_or_else(|| ApiError::missing("JOB_NOT_FOUND", "分发任务不存在或已结束"))?;
-    let path = tar_path(&state, &job.tar_path, false)?;
+    let path = tar_path(&job.tar_path, false)?;
     regular_tar(&path)?;
     Ok(archive_response(tokio::fs::File::open(path).await?).await?)
 }

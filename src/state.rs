@@ -23,6 +23,8 @@ pub struct AppState {
     pub image_import_lock: Arc<AsyncMutex<()>>,
     /// 本机 K3s 的导入临界区，传输与远端任务等待不在锁内。
     pub image_runtime_import_lock: Arc<AsyncMutex<()>>,
+    pub watched_image_api_exports:
+        Arc<AsyncMutex<HashMap<String, crate::images::ImagePackageSignature>>>,
     pub nginx_stats_lock: Arc<AsyncMutex<()>>,
     pub active_image_job: Arc<Mutex<Option<String>>>,
     pub active_jar_upgrade_job: Arc<Mutex<Option<String>>>,
@@ -55,6 +57,7 @@ impl AppState {
             images_dir,
             image_import_lock: Arc::new(AsyncMutex::new(())),
             image_runtime_import_lock: Arc::new(AsyncMutex::new(())),
+            watched_image_api_exports: Arc::new(AsyncMutex::new(HashMap::new())),
             nginx_stats_lock: Arc::new(AsyncMutex::new(())),
             active_image_job: Arc::new(Mutex::new(None)),
             active_jar_upgrade_job: Arc::new(Mutex::new(None)),

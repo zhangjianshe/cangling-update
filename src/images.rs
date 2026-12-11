@@ -732,23 +732,55 @@ fn queue_import(
     job
 }
 
+pub(crate) type ImagePackageSignature = (u64, Option<std::time::SystemTime>);
+
+async fn publish_image_api_archive(
+    state: &AppState,
+    temporary: &FsPath,
+    target: &FsPath,
+) -> io::Result<()> {
+    let watched = tokio::fs::canonicalize(&state.images_dir).await.ok();
+    if watched.as_deref() != target.parent() {
+        return tokio::fs::hard_link(temporary, target).await;
+    }
+
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的镜像包文件名"))?;
+    let metadata = tokio::fs::metadata(temporary).await?;
+    let mut exports = state.watched_image_api_exports.lock().await;
+    // Keep publication and registration together so the monitor cannot queue an API export.
+    tokio::fs::hard_link(temporary, target).await?;
+    exports.insert(name.to_owned(), (metadata.len(), metadata.modified().ok()));
+    Ok(())
+}
+
 /// Monitor the configured image directory. Existing files form the startup
 /// baseline; a new/changed archive must remain unchanged for one poll before
 /// it is queued, so files copied into the directory are never imported halfway.
 pub async fn monitor(state: AppState) {
-    type Signature = (u64, Option<std::time::SystemTime>);
     let dir = state.images_dir.clone();
     let mut baseline = package_signatures(&dir).await.unwrap_or_default();
-    let mut candidates: std::collections::HashMap<String, Signature> =
+    let mut candidates: std::collections::HashMap<String, ImagePackageSignature> =
         std::collections::HashMap::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let Ok(current) = package_signatures(&dir).await else {
-            continue;
+        let (current, exports) = {
+            let mut exports = state.watched_image_api_exports.lock().await;
+            let Ok(current) = package_signatures(&dir).await else {
+                continue;
+            };
+            (current, std::mem::take(&mut *exports))
         };
         baseline.retain(|name, _| current.contains_key(name));
         candidates.retain(|name, _| current.contains_key(name));
         for (name, signature) in &current {
+            if exports.get(name) == Some(signature) {
+                baseline.insert(name.clone(), *signature);
+                candidates.remove(name);
+                continue;
+            }
             if baseline.get(name) == Some(signature) {
                 candidates.remove(name);
                 continue;
@@ -767,7 +799,7 @@ pub async fn monitor(state: AppState) {
 
 async fn package_signatures(
     dir: &FsPath,
-) -> std::io::Result<std::collections::HashMap<String, (u64, Option<std::time::SystemTime>)>> {
+) -> io::Result<std::collections::HashMap<String, ImagePackageSignature>> {
     tokio::fs::create_dir_all(dir).await?;
     let mut entries = tokio::fs::read_dir(dir).await?;
     let mut out = std::collections::HashMap::new();

@@ -248,11 +248,10 @@ def main():
         api_token, cluster_token = "", uuid.uuid4().hex
         exports = root / "exports"
         exports.mkdir()
-        bundle = exports / "release" / "images.tar"
+        bundle = root / "master" / "watch" / "images.tar"
         env = dict(
             os.environ,
             PATH=f"{bin_dir}:{os.environ['PATH']}",
-            CANGLING_IMAGE_TAR_ROOT=str(exports),
             CANGLING_CLUSTER_TOKEN=cluster_token,
             TOKIO_WORKER_THREADS="2",
         )
@@ -350,9 +349,7 @@ def main():
             assert request(base, EXPORT, export, "export-1")[0] == 401
             assert request(base, EXPORT, export, token=api_token)[0] == 400
             assert submit(DISTRIBUTE, {**distribute, "tar_path": str(exports / "missing.tar")}, "missing")[0] == 404
-            assert submit(EXPORT, {**export, "tar_path": str(root / "outside.tar")}, "outside")[0] == 400
-            (exports / "alias").symlink_to(root, target_is_directory=True)
-            assert submit(EXPORT, {**export, "tar_path": str(exports / "alias" / "bad.tar")}, "alias")[0] == 400
+            assert submit(EXPORT, {**export, "tar_path": "relative.tar"}, "relative")[0] == 400
 
             export_job = accepted(EXPORT, export, "export-1")
             assert accepted(EXPORT, export, "export-1")["job_id"] == export_job["job_id"]
@@ -366,6 +363,9 @@ def main():
             with bundle.open("rb") as archive:
                 assert exported["result"]["sha256"] == hashlib.file_digest(archive, "sha256").hexdigest()
             assert exported["result"]["image_count"] == len(IMAGES)
+            # The monitor requires two polls to auto-deploy an ordinary new file.
+            time.sleep(6.5)
+            assert not (root / "master" / "runtime.json").exists(), "API export triggered automatic import"
             status, error = submit(EXPORT, export, "export-other-key")
             assert status == 409 and error["error"]["code"] == "TAR_ALREADY_EXISTS", (status, error)
             assert request(base, export_job["status_url"])[0] == 401
