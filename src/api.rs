@@ -241,6 +241,7 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::require_auth,
         ))
+        .merge(crate::images::managed_routes())
         .with_state(state)
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024 * 1024))
 }

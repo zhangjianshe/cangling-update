@@ -59,6 +59,9 @@ pub fn is_public(method: &Method, path: &str) -> bool {
         || path.starts_with("/api/cluster/accelerators/jobs/")
         || path == "/api/cluster/images"
         || path == "/api/cluster/images/import"
+        || path == "/api/cluster/images/bundles/export"
+        || path == "/api/cluster/images/bundles/import"
+        || path.starts_with("/api/cluster/images/bundles/archive/")
         || path == "/api/cluster/images/delete"
         || path.starts_with("/api/cluster/images/jobs/")
         || path.starts_with("/api/cluster/images/archive/")

@@ -19,7 +19,10 @@ pub struct AppState {
     pub accelerator_jobs: Arc<Mutex<std::collections::HashSet<String>>>,
     pub port: u16,
     pub images_dir: PathBuf,
+    /// 控制台和自动部署的批量导入队列。
     pub image_import_lock: Arc<AsyncMutex<()>>,
+    /// 本机 K3s 的导入临界区，传输与远端任务等待不在锁内。
+    pub image_runtime_import_lock: Arc<AsyncMutex<()>>,
     pub nginx_stats_lock: Arc<AsyncMutex<()>>,
     pub active_image_job: Arc<Mutex<Option<String>>>,
     pub active_jar_upgrade_job: Arc<Mutex<Option<String>>>,
@@ -51,6 +54,7 @@ impl AppState {
             port,
             images_dir,
             image_import_lock: Arc::new(AsyncMutex::new(())),
+            image_runtime_import_lock: Arc::new(AsyncMutex::new(())),
             nginx_stats_lock: Arc::new(AsyncMutex::new(())),
             active_image_job: Arc::new(Mutex::new(None)),
             active_jar_upgrade_job: Arc::new(Mutex::new(None)),

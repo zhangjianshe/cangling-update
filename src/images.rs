@@ -22,6 +22,15 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+#[path = "images_api.rs"]
+mod v1;
+#[path = "images_bundle.rs"]
+mod bundle;
+#[path = "images_managed.rs"]
+mod managed;
+pub use managed::routes as managed_routes;
+pub use v1::recover_image_api_jobs;
+
 #[derive(Debug, Deserialize, Default)]
 struct DirectoryQuery {
     directory: Option<String>,
@@ -73,6 +82,24 @@ struct WorkerImportRequest {
     source_url: String,
 }
 
+fn hex_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_image_reference(value: &str) -> bool {
+    !value.starts_with('-')
+        && value.len() <= 512
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-/:@".contains(&byte))
+        && value.rsplit('/').next().is_some_and(|part| {
+            part.split_once(':').is_some_and(|(name, tag)| !name.is_empty() && !tag.is_empty())
+        })
+}
+
 #[derive(Debug, Deserialize)]
 struct DeleteRequest {
     filenames: Vec<String>,
@@ -99,6 +126,7 @@ const CANGLING_APP_IMAGE_DIR: &str = "apps/base-images/linux";
 
 pub fn console_routes() -> Router<AppState> {
     Router::new()
+        .merge(managed::token_routes())
         .route("/api/images", get(overview))
         .route("/api/images/active-job", get(console_active_job))
         .route("/api/images/upload", post(upload))
@@ -303,6 +331,7 @@ async fn console_active_job(
 
 pub fn cluster_routes() -> Router<AppState> {
     Router::new()
+        .merge(v1::cluster_routes())
         .route("/api/cluster/images", get(worker_images))
         .route("/api/cluster/images/import", post(worker_import))
         .route("/api/cluster/images/delete", post(worker_image_delete))
@@ -930,7 +959,7 @@ async fn import_cluster(
             );
         }
         if id == self_id || state.cluster.role == Role::Standalone {
-            if import_file(&dir.join(filename)).await? {
+            if import_file(state, &dir.join(filename)).await? {
                 skipped += 1;
             }
         } else {
@@ -1083,7 +1112,7 @@ async fn worker_import(
                 0,
                 0,
             );
-            import_file(&target).await
+            import_file(&run_state, &target).await
         }
         .await;
         match result {
@@ -1190,34 +1219,52 @@ fn archive_is_installed(images: &[(String, String)], installed: &serde_json::Val
         })
 }
 
-async fn image_archive_already_installed(path: &FsPath) -> bool {
-    let path = path.to_path_buf();
-    let images = match tokio::task::spawn_blocking(move || archive_images(&path)).await {
-        Ok(Ok(images)) if !images.is_empty() => images,
-        _ => return false, // Unsupported metadata must never suppress a normal import.
-    };
-    let output = match tokio::process::Command::new("k3s")
+async fn runtime_image_report() -> Result<serde_json::Value, AppError> {
+    let output = tokio::process::Command::new("k3s")
         .args(["crictl", "images", "--output", "json"])
+        .kill_on_drop(true)
         .output()
-        .await
-    {
-        Ok(output) if output.status.success() => output,
-        _ => return false,
-    };
+        .await?;
+    if !output.status.success() {
+        return Err(AppError::internal("无法查询 K3s 容器运行时镜像"));
+    }
     serde_json::from_slice(&output.stdout)
-        .is_ok_and(|installed| archive_is_installed(&images, &installed))
+        .map_err(|_| AppError::internal("K3s 镜像清单格式不正确"))
 }
 
-async fn import_file(path: &FsPath) -> Result<bool, AppError> {
-    if image_archive_already_installed(path).await {
-        return Ok(true);
+async fn import_file(state: &AppState, path: &FsPath) -> Result<bool, AppError> {
+    let archive = path.to_path_buf();
+    let images = tokio::task::spawn_blocking(move || archive_images(&archive)).await;
+    let _guard = state.image_runtime_import_lock.lock().await;
+    if let Ok(Ok(images)) = images {
+        if !images.is_empty()
+            && runtime_image_report()
+                .await
+                .is_ok_and(|installed| archive_is_installed(&images, &installed))
+        {
+            return Ok(true);
+        }
     }
     if is_gzip_archive(path) {
         import_gzip_file(path).await?;
         return Ok(false);
     }
-    let output = tokio::process::Command::new("k3s")
-        .args(["ctr", "images", "import"])
+    import_tar(path, None).await?;
+    Ok(false)
+}
+
+async fn import_tar(path: &FsPath, platform: Option<&str>) -> Result<(), AppError> {
+    let mut command = tokio::process::Command::new("k3s");
+    command.arg("ctr");
+    if platform.is_some() {
+        command.args(["-n", "k8s.io"]);
+    }
+    command.args(["images", "import"]);
+    if let Some(platform) = platform {
+        command.args(["--platform", platform]);
+    }
+    let output = command
+        .kill_on_drop(true)
         .arg(path)
         .output()
         .await
@@ -1228,7 +1275,7 @@ async fn import_file(path: &FsPath) -> Result<bool, AppError> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(false)
+    Ok(())
 }
 
 fn is_gzip_archive(path: &FsPath) -> bool {
@@ -1284,6 +1331,10 @@ async fn download_archive(
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|_| AppError::not_found("镜像包不存在"))?;
+    archive_response(file).await
+}
+
+async fn archive_response(file: tokio::fs::File) -> Result<Response, AppError> {
     let len = file.metadata().await?.len();
     let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
     response.headers_mut().insert(

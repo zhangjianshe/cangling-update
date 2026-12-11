@@ -102,6 +102,18 @@ CREATE TABLE IF NOT EXISTS cluster_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS image_api_jobs (
+    id TEXT PRIMARY KEY,
+    operation TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    tar_path TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    UNIQUE (operation, request_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS image_api_active_export
+    ON image_api_jobs(tar_path) WHERE operation = 'export' AND active = 1;
 CREATE TABLE IF NOT EXISTS managed_hosts (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
