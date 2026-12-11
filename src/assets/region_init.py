@@ -159,10 +159,13 @@ def write_source(output, archive, entry, stage, table, extension):
             if stripped == 'DROP SEQUENCE IF EXISTS "sys_region_id_seq";':
                 removed["sequence"] += 1
                 continue
+            if stripped.startswith('CREATE SEQUENCE "sys_region_id_seq"'):
+                line = line.replace('CREATE SEQUENCE "sys_region_id_seq"', 'CREATE SEQUENCE IF NOT EXISTS "sys_region_id_seq"', 1)
             line = line.replace("'cl.sys_region_id_seq'::regclass", f"'{stage}.sys_region_id_seq'::regclass")
+            line = line.replace("'sys_region_id_seq'::regclass", f"'{stage}.sys_region_id_seq'::regclass")
             line = line.replace('"public"."gist_geometry_ops_2d"', f'{extension}."gist_geometry_ops_2d"')
             output.write(line.encode("utf-8"))
-    if removed != {"begin": 1, "commit": 1, "table": 1, "sequence": 1}:
+    if removed["begin"] != 1 or removed["commit"] != 1 or removed["table"] != 1 or removed["sequence"] not in (0, 1):
         raise RuntimeError(f"{entry} 的建表和事务语句不符合预期")
 
 
@@ -177,7 +180,7 @@ def import_one(remote, archive, item, percent):
         def write(text):
             output.write(text.encode("utf-8"))
         write(f'SELECT pg_advisory_xact_lock(209182, 1401);\nCREATE SCHEMA IF NOT EXISTS "{schema}";\n')
-        write(f'CREATE SCHEMA "{stage}";\nSET LOCAL search_path TO "{stage}", {extension}, public;\n')
+        write(f'CREATE SCHEMA "{stage}";\nSET LOCAL search_path TO "{stage}", {extension}, public;\nCREATE SEQUENCE IF NOT EXISTS "{stage}"."sys_region_id_seq";\n')
         write_source(output, archive, entry, stage, table, extension)
         # The complete import and promotion share one transaction. Existing data
         # is checked again under the same lock before any business rows change.
@@ -193,7 +196,11 @@ BEGIN
     ALTER TABLE {relation} ADD COLUMN IF NOT EXISTS "geom" {extension}.geometry;
     INSERT INTO {relation} ({COLUMNS}) SELECT {COLUMNS} FROM "{stage}"."{table}";
   ELSE
-    ALTER SEQUENCE "{stage}"."sys_region_id_seq" SET SCHEMA "{schema}";
+    IF to_regclass('{schema}.sys_region_id_seq') IS NULL THEN
+      ALTER SEQUENCE "{stage}"."sys_region_id_seq" SET SCHEMA "{schema}";
+    ELSE
+      ALTER TABLE "{stage}"."{table}" ALTER COLUMN "id" SET DEFAULT nextval('{schema}.sys_region_id_seq'::regclass);
+    END IF;
     ALTER TABLE "{stage}"."{table}" SET SCHEMA "{schema}";
   END IF;
   SELECT count(*) INTO target_count FROM {relation};
@@ -220,7 +227,7 @@ def repair_geometry(remote, archive, item):
     relation = f'"{schema}"."{table}"'
     report(5, f"正在准备 {database}.{schema}.{table} 缺失的空间几何，保留已有属性记录")
     with tempfile.TemporaryFile() as output:
-        output.write(f'CREATE SCHEMA "{stage}"; SET LOCAL search_path TO "{stage}", {extension}, public;\n'.encode())
+        output.write(f'CREATE SCHEMA "{stage}"; SET LOCAL search_path TO "{stage}", {extension}, public; CREATE SEQUENCE IF NOT EXISTS "{stage}"."sys_region_id_seq";\n'.encode())
         write_source(output, archive, entry, stage, table, extension)
         output.write(f"""
 SELECT pg_advisory_xact_lock(209182, 1401);
