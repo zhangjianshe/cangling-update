@@ -207,13 +207,13 @@ def eventually(check, timeout=15):
     raise AssertionError("Timed out waiting for API or node")
 
 
-def request(base, path, data=None, key=None, token=None):
+def request(base, path, data=None, key=None, token=None, method=None):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if key:
         headers["Idempotency-Key"] = key
-    req = Request(base + path, data=None if data is None else json.dumps(data).encode(), headers=headers)
+    req = Request(base + path, data=None if data is None else json.dumps(data).encode(), headers=headers, method=method)
     try:
         with OPENER.open(req, timeout=10) as response:
             return response.status, json.load(response)
@@ -245,14 +245,13 @@ def main():
         ip = bin_dir / "ip"
         ip.write_text("#!/usr/bin/env python3\nimport os\nprint('1.1.1.1 dev lo src ' + os.environ.get('IMAGE_TEST_IP', '127.0.0.1'))\n")
         ip.chmod(0o755)
-        api_token, cluster_token = uuid.uuid4().hex, uuid.uuid4().hex
+        api_token, cluster_token = "", uuid.uuid4().hex
         exports = root / "exports"
         exports.mkdir()
         bundle = exports / "release" / "images.tar"
         env = dict(
             os.environ,
             PATH=f"{bin_dir}:{os.environ['PATH']}",
-            CANGLING_IMAGE_API_TOKEN=api_token,
             CANGLING_IMAGE_TAR_ROOT=str(exports),
             CANGLING_CLUSTER_TOKEN=cluster_token,
             TOKIO_WORKER_THREADS="2",
@@ -312,6 +311,24 @@ def main():
             worker_port = free_port()
             start("worker", worker_port, base)
             database = root / "master" / "config" / "cangling.db"
+            legacy_token = subprocess.check_output(
+                [str(root / "master" / "cangling-update"), "--data-dir",
+                 str(root / "master" / "config"), "issue-session", "--username", "admin"],
+                text=True, env=env,
+            ).split("token=")[1].strip()
+            token_url = "/api/images/integration-token"
+            assert request(base, token_url, {})[0] == 401
+            assert request(base, token_url, token=legacy_token)[1] == {"configured": False}
+            status, issued = request(base, token_url, {}, token=legacy_token)
+            assert status == 200 and issued["token"].startswith("cui_"), status
+            api_token = issued["token"]
+            assert request(base, token_url, token=legacy_token)[1] == {"configured": True}
+            assert request(base, token_url, token=api_token)[0] == 401
+            with sqlite3.connect(database) as conn:
+                stored = conn.execute("SELECT value FROM cluster_settings WHERE key=?",
+                                      ("image_api_token_sha256",)).fetchone()[0]
+                assert stored == hashlib.sha256(api_token.encode()).hexdigest()
+                assert stored != api_token
             worker_id = (root / "worker" / "config" / "node-id").read_text().strip()
             master_id = (root / "master" / "config" / "node-id").read_text().strip()
 
@@ -425,11 +442,6 @@ def main():
             retried = poll(accepted(DISTRIBUTE, retry_body, "retry-failed-node"))
             assert retried["status"] == "succeeded" and retried["nodes"][0]["status"] == "imported", retried
 
-            legacy_token = subprocess.check_output(
-                [str(root / "master" / "cangling-update"), "--data-dir",
-                 str(root / "master" / "config"), "issue-session", "--username", "admin"],
-                text=True, env=env,
-            ).split("token=")[1].strip()
             assert request(base, "/api/images", token=api_token)[0] == 401
             assert request(base, "/api/images", token=legacy_token)[0] == 200
             with sqlite3.connect(database) as conn:
@@ -520,7 +532,15 @@ def main():
             _, base = start("master", master_port)
             assert "启动时无法恢复镜像 API 任务" in (root / "master" / "http.log").read_text()
             assert request(base, "/api/images", token=legacy_token)[0] == 200
-            print("Image API: local reuse, pinned registry fallback, duplicate references, offline catch-up, failed-node retry, legacy TAR/gzip imports, concurrency, staging and restart recovery passed")
+            status, replacement = request(base, token_url, {}, token=legacy_token)
+            assert status == 200
+            assert request(base, "/api/v1/images/nodes", token=api_token)[0] == 401
+            api_token = replacement["token"]
+            assert request(base, "/api/v1/images/nodes", token=api_token)[0] == 200
+            assert request(base, token_url, token=legacy_token, method="DELETE")[0] == 200
+            assert request(base, "/api/v1/images/nodes", token=api_token)[0] == 401
+            assert request(base, token_url, token=legacy_token)[1] == {"configured": False}
+            print("Image API: service-issued token scope/rotation/revocation, local reuse, pinned registry fallback, duplicate references, offline catch-up, failed-node retry, legacy TAR/gzip imports, concurrency, staging and restart recovery passed")
         except Exception:
             for path in set(logs):
                 print(f"--- {path.parent.name} ---\n{path.read_text()}", file=sys.stderr)

@@ -126,6 +126,7 @@ const CANGLING_APP_IMAGE_DIR: &str = "apps/base-images/linux";
 
 pub fn console_routes() -> Router<AppState> {
     Router::new()
+        .merge(managed::token_routes())
         .route("/api/images", get(overview))
         .route("/api/images/active-job", get(console_active_job))
         .route("/api/images/upload", post(upload))

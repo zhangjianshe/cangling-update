@@ -173,7 +173,7 @@ curl -s 'http://localhost:5400/hostinfo?color=0'   # 无颜色
 
 #### 外部程序打包和分发镜像
 
-在主节点的服务环境中设置 `CANGLING_IMAGE_API_TOKEN`。这些接口使用 `Authorization: Bearer <集成令牌>`。主节点用 `CANGLING_IMAGE_TAR_ROOT` 指定镜像包目录，默认是 `/opt/cangling/image-exports`。镜像包目录应位于自动导入监控目录之外。参与远程导出和导入的工作节点需要运行支持这些接口的版本。
+登录主节点控制台，在“镜像 → 接口集成”点击“生成令牌”，将仅显示一次的令牌保存到 CIS 的集成配置。这些接口使用 `Authorization: Bearer <集成令牌>`。令牌由服务签发，仅在本机数据库保存 SHA-256，持续有效直至重新生成或撤销。令牌只可访问镜像集成接口，不能用作控制台登录；原 `CANGLING_IMAGE_API_TOKEN` 环境变量不再用于认证。主节点用 `CANGLING_IMAGE_TAR_ROOT` 指定镜像包目录，默认是 `/opt/cangling/image-exports`。镜像包目录应位于自动导入监控目录之外。参与远程导出和导入的工作节点需要运行支持这些接口的版本。
 
 | 方法和路径 | 请求 |
 | --- | --- |

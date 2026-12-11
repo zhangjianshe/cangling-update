@@ -6773,6 +6773,16 @@
           <button class="btn" id="btn-images-refresh">刷新</button>
         </div>
         <div id="flash" hidden></div>
+        <div class="card" id="image-integration-card">
+          <h3>接口集成</h3>
+          <p class="hint">为 CIS 等外部系统签发镜像接口令牌，支持后台免登录调用。令牌持续有效，重新生成或撤销后旧令牌立即失效。</p>
+          <p class="hint" id="image-integration-status" role="status">正在读取令牌状态…</p>
+          <div class="row"><button type="button" class="btn primary" id="image-integration-issue" disabled>生成令牌</button><button type="button" class="btn danger" id="image-integration-revoke" disabled>撤销令牌</button></div>
+          <div id="image-integration-secret" hidden>
+            <p class="hint">令牌仅显示一次，请复制到 CIS 的「集成令牌」。离开或刷新页面后不再显示。</p>
+            <input id="image-integration-token" type="text" readonly autocomplete="off" aria-label="新生成的镜像接口令牌" style="width:100%" />
+          </div>
+        </div>
         <div class="card">
           <h3>本地镜像包</h3>
           <div class="row" style="margin-bottom:12px;flex-wrap:nowrap;overflow-x:auto">
@@ -6800,6 +6810,10 @@
           <p class="hint">选择节点后，可将上方镜像包导入所选在线节点。</p>
           <div id="node-images"><div class="empty">正在加载…</div></div>
         </div>`;
+      $("#image-integration-issue").onclick = () => updateImageIntegrationToken(false);
+      $("#image-integration-revoke").onclick = () => updateImageIntegrationToken(true);
+      $("#image-integration-token").onclick = event => event.target.select();
+      loadImageIntegrationToken();
       $("#btn-images-refresh").onclick = loadImages;
       $("#btn-images-dir").onclick = () => openDirPicker("images-dir", async () => { localStorage.setItem("cangling_images_dir", $("#images-dir").value.trim()); await loadImages(); });
       $("#images-dir").onchange = () => { localStorage.setItem("cangling_images_dir", $("#images-dir").value.trim()); loadImages(); };
@@ -6814,6 +6828,54 @@
       state.selectedNodeImages = new Set();
       await loadImages();
       startImageMonitorPoll();
+    }
+
+    function showImageIntegrationTokenState(configured) {
+      const status = $("#image-integration-status");
+      if (!status) return;
+      status.dataset.configured = String(configured);
+      status.textContent = configured ? "已签发令牌，可在 CIS 中配置使用。" : "尚未签发令牌。";
+      $("#image-integration-issue").disabled = false;
+      $("#image-integration-issue").textContent = configured ? "重新生成令牌" : "生成令牌";
+      $("#image-integration-revoke").disabled = !configured;
+    }
+
+    async function loadImageIntegrationToken() {
+      const status = $("#image-integration-status");
+      try {
+        const result = await api("/api/images/integration-token");
+        if (status && status.isConnected) showImageIntegrationTokenState(result.configured);
+      } catch (error) {
+        if (status && status.isConnected) status.textContent = error.message;
+      }
+    }
+
+    async function updateImageIntegrationToken(revoke) {
+      const status = $("#image-integration-status");
+      const configured = status.dataset.configured === "true";
+      if ((revoke || configured) && !(await confirmDialog(revoke
+          ? "撤销后，使用该令牌的 CIS 后台请求将无法通过认证。确定撤销？"
+          : "重新生成后旧令牌立即失效，需要更新 CIS 中的配置。确定重新生成？", {danger:true}))) return;
+      if (!status.isConnected) return;
+      $("#image-integration-issue").disabled = true;
+      $("#image-integration-revoke").disabled = true;
+      $("#image-integration-token").value = "";
+      $("#image-integration-secret").hidden = true;
+      try {
+        const result = await api("/api/images/integration-token", {method: revoke ? "DELETE" : "POST"});
+        if (!status.isConnected) return;
+        showImageIntegrationTokenState(!revoke);
+        if (!revoke) {
+          $("#image-integration-token").value = result.token;
+          $("#image-integration-secret").hidden = false;
+          $("#image-integration-token").focus();
+          $("#image-integration-token").select();
+        }
+      } catch (error) {
+        if (!status.isConnected) return;
+        showImageIntegrationTokenState(configured);
+        status.textContent = error.message + "；请求结果待确认，请刷新令牌状态。";
+      }
     }
 
     async function renderJarUpgrade() {
