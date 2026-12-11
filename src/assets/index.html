@@ -151,7 +151,7 @@
     .mark svg { width: 100%; height: 100%; display: block; }
     .mark-lg { width: 40px; height: 40px; }
     .topbar-logo {
-      display: block; width: 140px; height: 40px;
+      display: block; width: 170px; height: 75px; object-fit: contain; flex: none;
       color: #24292f;
     }
     :root[data-theme="dark"] .topbar-logo { color: #f0f6fc; }
@@ -1127,6 +1127,7 @@
     .gate-footer a:hover { text-decoration: underline; }
     .gate[hidden], .app[hidden] { display: none !important; }
     #who { color: var(--text); }
+    .user-menu-version { margin-left: 8px; color: var(--muted); font-size: 12px; font-weight: 400; white-space: nowrap; }
     .overlay {
       position: fixed; inset: 0; z-index: 40;
       background: rgba(1, 4, 9, 0.65);
@@ -1536,7 +1537,7 @@
     @media (max-width: 900px) {
       .shell { grid-template-columns: minmax(160px, 34vw) minmax(0, 1fr); }
       .top-nav { margin-left: 4px; }
-      .topbar-logo { width: 116px; height: 34px; }
+      .topbar-logo { width: 170px; height: 75px; }
       .gate-logo { right: 10px; bottom: 10px; width: 145px; }
       .modal { height: 100%; }
       .compose-edit {
@@ -1553,7 +1554,7 @@
 <body>
   <div class="gate" id="gate">
     <div class="card">
-      <img class="gate-logo" src="login-illustration.svg?v=__APP_VERSION__" alt="卫星环绕地球的 IMAGE BOT 插画" />
+      <img class="gate-logo" src="login-illustration.svg?v=__APP_VERSION__" alt="IMAGE·BOT 卫星与麦田日出插画" />
       <h3 class="gate-title" id="gate-title">系统更新登录</h3>
       <div id="gate-flash" hidden></div>
       <div class="field"><label>用户名</label><input id="gate-user" type="text" autocomplete="off" data-1p-ignore data-lpignore="true" /></div>
@@ -1571,28 +1572,7 @@
     <header>
       <div class="header-left">
         <a class="brand" href="./" title="返回首页">
-        <svg class="topbar-logo" viewBox="0 0 640 180" role="img" aria-label="IMAGE BOT">
-          <g transform="translate(12 8)" fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M15 119C42 35 123 16 158 72" stroke="#A7B3BF" stroke-width="3"/>
-            <circle cx="80" cy="99" r="51" fill="#3B91E8" stroke="#246FB7" stroke-width="4"/>
-            <g stroke="#DDF2FF" stroke-width="2.5" opacity="0.9">
-              <path d="M29 99h102"/><path d="M36 76c25 11 63 11 88 0M36 122c25-11 63-11 88 0"/>
-              <ellipse cx="80" cy="99" rx="20" ry="51"/><ellipse cx="80" cy="99" rx="39" ry="51"/>
-            </g>
-            <g transform="translate(123 29) rotate(18 24 14)">
-              <rect x="17" y="6" width="22" height="16" rx="3" fill="#263746" stroke="none"/>
-              <path d="M17 9H1v10h16M39 9h16v10H39" fill="#337FD0" stroke="#245E9C" stroke-width="2"/>
-            </g>
-          </g>
-          <g transform="translate(0 15)" font-family="Orbitron, Oxanium, 'Bank Gothic', 'Eurostile Extended', 'Arial Black', monospace" font-size="68" font-weight="700" letter-spacing="5">
-            <text x="184" y="113" fill="currentColor">IMAGE</text>
-            <text class="logo-accent" x="433" y="113">BOT</text>
-          </g>
-        </svg>
-        <div>
-          <h1>系统更新</h1>
-          <small class="brand-version">版本 v__APP_VERSION__</small>
-        </div>
+        <img class="topbar-logo" src="image-bot.svg?v=__APP_VERSION__" width="170" height="75" alt="IMAGE·BOT" />
       </a>
       <nav class="top-nav" aria-label="功能切换">
         <button type="button" class="btn" id="btn-cluster" title="主机节点"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h.01M6 17.5h.01"/></svg>主机节点</button>
@@ -1611,7 +1591,7 @@
         <div class="user-menu-wrap">
           <button type="button" class="btn" id="btn-user-menu" aria-expanded="false" aria-haspopup="true">更多 ▾</button>
           <div class="user-menu-panel" id="user-menu-panel" hidden>
-            <div class="user-menu-who" id="who"></div>
+            <div class="user-menu-who"><span id="who"></span><span class="user-menu-version">v__APP_VERSION__</span></div>
             <button type="button" class="btn btn-meta" id="btn-meta" title="系统信息">系统信息</button>
             <button type="button" class="btn" id="btn-self-update">更新自己</button>
             <button type="button" class="btn" id="btn-pass">修改密码</button>
