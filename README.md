@@ -694,6 +694,7 @@ cangling-update [选项] [命令]
   authorize-tunnel-key 授权隧道客户端 Ed25519 公钥
                        --public-key      OpenSSH 公钥文件
   init-cert            将内置维护公钥加入隧道及主机 root SSH 授权列表（需 root）
+  file-hash <FILE>     计算文件 SHA-256 并在同目录生成 <文件名>.sha256 校验文件
 
 选项：
   --bind               监听地址（环境变量 CANGLING_BIND，默认 0.0.0.0）

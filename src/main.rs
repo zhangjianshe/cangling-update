@@ -221,6 +221,11 @@ enum Command {
     },
     /// 安装内置维护公钥到隧道授权列表和主机 root SSH 授权列表
     InitCert,
+    /// 计算文件的 SHA-256 哈希并在同目录生成 <文件名>.sha256 校验文件
+    FileHash {
+        /// 待计算哈希的文件路径
+        file: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -353,6 +358,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::InitCert) => {
             let paths = AppPaths::resolve(cli.data_dir)?;
             return cert::init(&paths.config_dir);
+        }
+        Some(Command::FileHash { file }) => {
+            return file_hash_cli(&file);
         }
         None => {
             if service::is_installed() && !service::running_as_systemd_service() {
@@ -700,6 +708,53 @@ fn ensure_initial_admin(
     Ok(())
 }
 
+fn write_file_hash(path: &Path) -> anyhow::Result<(PathBuf, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("无法读取文件：{}", path.display()))?;
+    if !meta.is_file() {
+        bail!("目标不是普通文件：{}", path.display());
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .context("输入路径缺少有效 UTF-8 文件名")?;
+
+    let mut reader = std::fs::File::open(path)
+        .with_context(|| format!("无法打开文件：{}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("读取文件失败：{}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    let line = format!("{digest} {file_name}\n");
+
+    let out_name = format!("{file_name}.sha256");
+    let out_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&out_name),
+        _ => PathBuf::from(&out_name),
+    };
+    std::fs::write(&out_path, &line)
+        .with_context(|| format!("写入校验文件失败：{}", out_path.display()))?;
+    Ok((out_path, line))
+}
+
+fn file_hash_cli(path: &Path) -> anyhow::Result<()> {
+    let (out_path, line) = write_file_hash(path)?;
+    println!("已生成 {}：{}", out_path.display(), line.trim_end());
+    Ok(())
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("shutting down");
@@ -738,5 +793,29 @@ mod tests {
 
         assert_eq!(db::user_count(&conn).unwrap(), 1);
         assert_eq!(original.password_hash, unchanged.password_hash);
+    }
+
+    #[test]
+    fn file_hash_writes_sidecar_sha256_and_parses_cli() {
+        let parsed = Cli::try_parse_from(["cangling-update", "file-hash", "/tmp/demo.zip"]).unwrap();
+        match parsed.command {
+            Some(Command::FileHash { file }) => assert_eq!(file, PathBuf::from("/tmp/demo.zip")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let dir = std::env::temp_dir().join(format!("cangling-file-hash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("sys_region_full.zip");
+        std::fs::write(&target, b"hello world\n").unwrap();
+
+        let (out_path, line) = write_file_hash(&target).unwrap();
+        assert_eq!(out_path, dir.join("sys_region_full.zip.sha256"));
+        let expected = "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447 sys_region_full.zip\n";
+        assert_eq!(line, expected);
+        assert_eq!(std::fs::read_to_string(&out_path).unwrap(), expected);
+
+        assert!(write_file_hash(&dir).is_err());
+        assert!(write_file_hash(&dir.join("missing.zip")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
