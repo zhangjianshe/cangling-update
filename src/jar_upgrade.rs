@@ -30,11 +30,19 @@ const REQUIRED_JARS: [&str; 4] = [
 ];
 static UPGRADING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn is_upgrading() -> bool {
+    UPGRADING.load(Ordering::SeqCst)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/jar-upgrade/status", get(status))
         .route("/api/jar-upgrade/check", post(check_environment))
         .route("/api/jar-upgrade/upload", post(upload))
+        .route(
+            "/api/jar-upgrade/online",
+            get(online_status).post(online_start),
+        )
         .route("/api/jar-upgrade/run", post(run))
         .route("/api/jar-upgrade/repair-storage", post(repair_storage))
 }
@@ -93,6 +101,7 @@ struct JarUpgradeStatus {
     skipped_nodes: usize,
     upgrading: bool,
     active_job: Option<crate::progress::JobProgress>,
+    online_job: Option<crate::progress::JobProgress>,
     files: Vec<JarFileStatus>,
     checked_at: Option<String>,
     nodes: Vec<JarNodeStatus>,
@@ -171,6 +180,7 @@ async fn load_status_at(root: &Path) -> Result<JarUpgradeStatus, AppError> {
         skipped_nodes,
         upgrading: UPGRADING.load(Ordering::SeqCst),
         active_job: None,
+        online_job: None,
         files,
         checked_at: (!report.checked_at.is_empty()).then_some(report.checked_at),
         nodes: report.nodes,
@@ -186,7 +196,22 @@ async fn status(State(state): State<AppState>) -> Result<Json<JarUpgradeStatus>,
         .map_err(|_| AppError::internal("jar job lock"))?
         .clone();
     status.active_job = id.and_then(|id| state.jobs.get(&id));
+    status.online_job = crate::jar_store::current_online_job(&state);
     Ok(Json(status))
+}
+
+async fn online_status(
+    State(state): State<AppState>,
+) -> Json<Option<crate::progress::JobProgress>> {
+    Json(crate::jar_store::current_online_job(&state))
+}
+
+async fn online_start(
+    State(state): State<AppState>,
+) -> Result<Json<crate::progress::JobProgress>, AppError> {
+    crate::jar_store::start_online_fetch_incoming(state)
+        .await
+        .map(Json)
 }
 
 async fn check_environment(
@@ -658,6 +683,9 @@ async fn upload(mut multipart: Multipart) -> Result<Json<JarUpgradeStatus>, AppE
     if UPGRADING.load(Ordering::SeqCst) {
         return Err(AppError::conflict("JAR 升级正在执行，暂时不能覆盖上传目录"));
     }
+    if crate::jar_store::is_online_running() {
+        return Err(AppError::conflict("正在在线获取 JAR，请等待当前任务完成"));
+    }
     let incoming = incoming_dir();
     tokio::fs::create_dir_all(&incoming).await?;
     let mut received = Vec::new();
@@ -726,6 +754,9 @@ async fn upload(mut multipart: Multipart) -> Result<Json<JarUpgradeStatus>, AppE
 async fn run(
     State(state): State<AppState>,
 ) -> Result<Json<crate::progress::JobProgress>, AppError> {
+    if crate::jar_store::is_online_running() {
+        return Err(AppError::conflict("正在在线获取 JAR，请等待下载完成后再执行升级"));
+    }
     let current = load_status().await?;
     if !current.ready {
         return Err(AppError::bad(

@@ -169,8 +169,9 @@
     }
     .header-right { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; justify-content: flex-end; }
     header .btn {
-      height: 34px; display: inline-flex; align-items: center; box-sizing: border-box;
+      height: 34px; display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box;
     }
+    #btn-user-menu svg { display: block; width: 15px; height: 15px; flex: 0 0 auto; }
     .user-menu-wrap { position: relative; }
     .user-menu-panel {
       position: absolute; top: calc(100% + 8px); right: 0; z-index: 42;
@@ -1589,7 +1590,7 @@
       </div>
       <div class="header-right">
         <div class="user-menu-wrap">
-          <button type="button" class="btn" id="btn-user-menu" aria-expanded="false" aria-haspopup="true">更多 ▾</button>
+          <button type="button" class="btn" id="btn-user-menu" title="设置" aria-expanded="false" aria-haspopup="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>设置 ▾</button>
           <div class="user-menu-panel" id="user-menu-panel" hidden>
             <div class="user-menu-who"><span id="who"></span><span class="user-menu-version">v__APP_VERSION__</span></div>
             <button type="button" class="btn btn-meta" id="btn-meta" title="系统信息">系统信息</button>
@@ -6871,6 +6872,8 @@
 
     function drawJarUpgrade(data) {
       const skippedNodes = (data.nodes || []).filter(node => !node.ok);
+      const onlineJob = data.online_job && !data.online_job.done ? data.online_job : null;
+      const busy = Boolean(data.upgrading || onlineJob);
       const rows = (data.files || []).map(file => `<tr>
         <td><code>${esc(file.name)}</code></td>
         <td class="${file.present ? "jar-status-ok" : "jar-status-missing"}">${file.present ? "已就绪" : "缺失"}</td>
@@ -6890,7 +6893,7 @@
         </div>
         <div id="flash" hidden></div>
         ${skippedNodes.length ? `<div class="flash" id="jar-upgrade-skipped">${skippedNodes.length} 个节点检查失败，将跳过：${skippedNodes.map(node => esc(node.name)).join("、")}。仅升级检查通过且匹配本批次 JAR 的目标。</div>` : ""}
-        <p class="hint">本批次可升级目标：${Number(data.eligible_targets || 0)} 个。${data.ready ? "已具备执行条件。" : "请上传匹配的 JAR、检查环境并生成升级脚本。"}</p>
+        <p class="hint">本批次可升级目标：${Number(data.eligible_targets || 0)} 个。${data.ready ? "已具备执行条件。" : "请上传或在线更新匹配的 JAR、检查环境并生成升级脚本。"}</p>
         <div class="jar-upgrade-grid">
           <div class="card">
             <h3>待发布 JAR</h3>
@@ -6898,8 +6901,9 @@
             <table><thead><tr><th>文件名</th><th>状态</th><th>大小</th><th>修改时间</th></tr></thead><tbody>${rows}</tbody></table>
             <div class="jar-upgrade-actions">
               <input id="jar-files" type="file" accept=".jar,application/java-archive" multiple hidden />
-              <button class="btn" id="btn-jar-upload" ${data.upgrading ? "disabled" : ""}>选择并上传 JAR</button>
-              <button class="btn primary" id="btn-jar-run" ${data.ready && !data.upgrading ? "" : "disabled"}>${data.upgrading ? "正在升级…" : "执行升级"}</button>
+              <button class="btn" id="btn-jar-upload" ${busy ? "disabled" : ""}>选择并上传 JAR</button>
+              <button class="btn" id="btn-jar-online" title="从线上软件源下载最新 JAR 到待发布目录" ${busy ? "disabled" : ""}>${onlineJob ? "正在在线更新…" : "在线更新"}</button>
+              <button class="btn primary" id="btn-jar-run" ${data.ready && !busy ? "" : "disabled"}>${data.upgrading ? "正在升级…" : "执行升级"}</button>
               <div class="jar-run-progress" id="jar-run-progress" hidden role="status" aria-live="polite"><progress id="jar-run-bar" max="100" aria-label="JAR 升级进度"></progress><span id="jar-run-percent"></span><span class="jar-run-progress-message" id="jar-run-message"></span></div>
             </div>
             <div class="progress-wrap" id="jar-upload-progress" hidden>
@@ -6909,34 +6913,91 @@
           </div>
           <div class="card">
             <h3>升级流程</h3>
-            <ol class="hint"><li>点击“检查环境”，检查 K3s Deployment 或 Docker 容器中的 JAR 挂载路径</li><li>检查通过后自动生成升级脚本</li><li>可选择 1～4 个固定名称的 JAR；仅更新与上传文件匹配的工作负载</li><li>每个目标先备份旧 JAR，再替换并滚动重启验证</li></ol>
+            <ol class="hint"><li>点击“检查环境”，检查 K3s Deployment 或 Docker 容器中的 JAR 挂载路径</li><li>检查通过后自动生成升级脚本</li><li>可本地上传 1～4 个固定名称的 JAR，或点击“在线更新”拉取最新包；仅更新与待发布文件匹配的工作负载</li><li>每个目标先备份旧 JAR，再替换并滚动重启验证</li></ol>
             <p class="hint">脚本：<code>${esc(data.script)}</code></p>
-            <pre class="task-log" id="jar-upgrade-log">${data.upgrading ? "升级任务正在运行…" : "等待操作"}</pre>
+            <pre class="task-log" id="jar-upgrade-log">${data.upgrading ? "升级任务正在运行…" : onlineJob ? esc(onlineJob.message || "正在在线获取最新 JAR…") : "等待操作"}</pre>
           </div>
         </div>
         <div class="card" style="margin-top:14px">
           <h3>环境检查结果</h3>
           <p class="hint">${data.checked_at ? `检查时间：${esc(fmtDateTime(data.checked_at))}` : "尚未检查环境。检查失败的节点会保留原因并跳过，不阻断其他可升级目标。"}</p>
           <div class="table-scroll"><table><thead><tr><th>主机</th><th>地址</th><th>状态</th><th>说明</th><th>发现的容器</th></tr></thead><tbody>${nodeRows || '<tr><td colspan="5">尚无检查结果</td></tr>'}</tbody></table></div>
-        </div>
-        <div class="card" style="margin-top:14px">
-          <div class="title-row" style="margin-bottom:8px">
-            <div>
-              <h3 style="margin:0">共享存储修复</h3>
-              <p class="hint" style="margin:5px 0 0">由 20 节点通过免密 SSH 修复 20、21、22、50 的业务共享盘，不修改 <code>/nfsgpu</code>。</p>
-            </div>
-            <button class="btn danger" id="btn-jar-repair-storage" ${data.upgrading ? "disabled" : ""}>修复 NFS 权限问题</button>
-          </div>
-          <p class="hint">固定迁移：<code>10.166.48.1:/yw</code> → <code>//10.166.48.1/yw</code>，挂载点保持 <code>/nfs1</code>。本次一次性凭据已内置，不会进入浏览器请求或任务日志。</p>
         </div>`;
       $("#btn-jar-refresh").onclick = renderJarUpgrade;
       $("#btn-jar-check").onclick = checkJarEnvironment;
       $("#btn-jar-upload").onclick = () => $("#jar-files").click();
+      $("#btn-jar-online").onclick = fetchJarUpgradeOnline;
       $("#jar-files").onchange = uploadJarFiles;
       $("#btn-jar-run").onclick = runJarUpgrade;
-      $("#btn-jar-repair-storage").onclick = openJarStorageRepair;
       if (data.active_job && !data.active_job.done) watchJarUpgrade(data.active_job.id, data.active_job);
+      else if (onlineJob) watchJarOnlineDownload(onlineJob.id, onlineJob);
       else setJarRunProgress(null);
+    }
+
+    function setJarOnlineProgress(job) {
+      const wrap = $("#jar-upload-progress");
+      if (!wrap) return;
+      wrap.hidden = !job || !!job.done;
+      if (wrap.hidden) return;
+      const pct = Math.max(0, Math.min(100, Math.round(Number(job.percent) || 0)));
+      const msg = $("#jar-upload-message"), pctEl = $("#jar-upload-percent"), bar = $("#jar-upload-bar");
+      if (msg) msg.textContent = job.message || "正在在线获取最新 JAR…";
+      if (pctEl) pctEl.textContent = pct + "%";
+      if (bar && bar.style) bar.style.width = pct + "%";
+    }
+
+    async function fetchJarUpgradeOnline() {
+      const button = $("#btn-jar-online");
+      const uploadBtn = $("#btn-jar-upload");
+      const runBtn = $("#btn-jar-run");
+      if (button) { button.disabled = true; button.textContent = "正在在线更新…"; }
+      if (uploadBtn) uploadBtn.disabled = true;
+      if (runBtn) runBtn.disabled = true;
+      setJarOnlineProgress({ percent: 0, message: "正在连接线上软件源…", done: false });
+      try {
+        const job = await api("/api/jar-upgrade/online", { method: "POST" });
+        if ($("#btn-jar-online") === button) watchJarOnlineDownload(job.id, job);
+      } catch (e) {
+        if ($("#btn-jar-online") !== button) return;
+        setJarOnlineProgress(null);
+        await renderJarUpgrade();
+        flash("err", "在线更新 JAR 失败：" + e.message);
+      }
+    }
+
+    function watchJarOnlineDownload(jobId, initialJob) {
+      stopJarUpgradePoll();
+      jarUpgradePoll.jobId = jobId;
+      setJarOnlineProgress(initialJob || { percent: 0, message: "正在在线获取最新 JAR…", done: false });
+      const onlineBtn = $("#btn-jar-online"), uploadBtn = $("#btn-jar-upload"), runBtn = $("#btn-jar-run");
+      if (onlineBtn) { onlineBtn.disabled = true; onlineBtn.textContent = "正在在线更新…"; }
+      if (uploadBtn) uploadBtn.disabled = true;
+      if (runBtn) runBtn.disabled = true;
+      const poll = async () => {
+        try {
+          const job = await api("/api/jobs/" + encodeURIComponent(jobId));
+          if (jarUpgradePoll.jobId !== jobId) return;
+          setJarOnlineProgress(job);
+          const log = $("#jar-upgrade-log");
+          if (log) log.textContent = job.message || job.phase || "正在在线获取最新 JAR…";
+          if (job.done) {
+            stopJarUpgradePoll();
+            setJarOnlineProgress(null);
+            await renderJarUpgrade();
+            flash(job.error ? "err" : "ok", job.error ? "在线更新 JAR 失败：" + job.error : (job.message || "已在线更新待发布 JAR"));
+            return;
+          }
+        } catch (e) {
+          if (jarUpgradePoll.jobId !== jobId) return;
+          stopJarUpgradePoll();
+          setJarOnlineProgress(null);
+          await renderJarUpgrade();
+          flash("err", "在线更新 JAR 失败：" + e.message);
+          return;
+        }
+        if (jarUpgradePoll.jobId === jobId) jarUpgradePoll.timer = setTimeout(poll, 500);
+      };
+      poll();
     }
 
     async function checkJarEnvironment() {
@@ -6953,88 +7014,6 @@
       }
     }
 
-    function openJarStorageRepair() {
-      closeDialog();
-      const modal = $("#dialog-modal");
-      if (modal) modal.classList.add("form-modal");
-      $("#dialog-title").textContent = "修复集群共享存储";
-      $("#dialog-body").innerHTML = `
-        <div class="storage-form">
-          <div class="card" style="margin:0 0 14px">
-            <p style="margin:0 0 8px"><strong>执行节点：</strong>20（本机）、21、22、50</p>
-            <p style="margin:0 0 8px"><strong>存储切换：</strong><code>10.166.48.1:/yw</code> → <code>//10.166.48.1/yw</code></p>
-            <p style="margin:0"><strong>挂载点：</strong><code>/nfs1</code>（<code>/nfsgpu</code> 不做任何修改）</p>
-          </div>
-          <div class="flash err">系统会先通过免密 SSH 预检全部四台主机；全部通过后才逐台切换、验证写入、替换半小时检查任务，并重启使用 /nfs1 的容器。挂载失败会尝试恢复原 NFS。</div>
-          <label class="check-line"><input id="jar-repair-confirm" type="checkbox" /> 我确认现在执行四节点共享存储修复</label>
-          <div class="flash err" id="jar-repair-error" role="alert" hidden></div>
-        </div>`;
-      setDialogAction("确认修复并重启", submitJarStorageRepair);
-      const action = $("#dialog-extra");
-      const confirm = $("#jar-repair-confirm");
-      const sync = () => { action.disabled = !confirm.checked; };
-      action.disabled = true;
-      confirm.onchange = sync;
-      $("#dialog").hidden = false;
-      confirm.focus();
-    }
-
-    async function submitJarStorageRepair() {
-      const action = $("#dialog-extra");
-      const error = $("#jar-repair-error");
-      const body = {
-        server: "10.166.48.1",
-        share: "yw",
-        target_dir: "/nfs1",
-        username: "nyc",
-        options: "",
-      };
-      action.disabled = true;
-      error.hidden = true;
-      try {
-        const job = await api("/api/jar-upgrade/repair-storage", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
-        closeDialog();
-        const repairButton = $("#btn-jar-repair-storage");
-        if (repairButton) {
-          repairButton.disabled = true;
-          repairButton.textContent = "正在修复…";
-        }
-        const log = $("#jar-upgrade-log");
-        if (log) log.textContent = "正在检查并修复集群共享存储…";
-        watchJarStorageRepair(job.id);
-      } catch (e) {
-        error.textContent = e.message;
-        error.hidden = false;
-        action.disabled = false;
-      }
-    }
-
-    function watchJarStorageRepair(jobId) {
-      stopJarUpgradePoll();
-      jarUpgradePoll.jobId = jobId;
-      const poll = async () => {
-        try {
-          const job = await api("/api/jobs/" + jobId);
-          const log = $("#jar-upgrade-log");
-          if (log) log.textContent = job.message || job.phase;
-          if (job.done) {
-            stopJarUpgradePoll();
-            await renderJarUpgrade();
-            flash(job.error ? "err" : "ok", job.error || "集群共享存储修复完成");
-          }
-        } catch (e) {
-          stopJarUpgradePoll();
-          flash("err", e.message);
-        }
-      };
-      jarUpgradePoll.timer = setInterval(poll, 1000);
-      poll();
-    }
-
     function uploadJarFiles() {
       const input = $("#jar-files");
       const files = Array.from((input && input.files) || []);
@@ -7048,6 +7027,8 @@
       xhr.open("POST", appPath("/api/jar-upgrade/upload"));
       const token = sessionToken(); if (token) xhr.setRequestHeader("Authorization", "Bearer " + token);
       $("#btn-jar-upload").disabled = true;
+      const onlineBtn = $("#btn-jar-online");
+      if (onlineBtn) onlineBtn.disabled = true;
       $("#btn-jar-run").disabled = true;
       $("#jar-upload-progress").hidden = false;
       xhr.upload.onprogress = event => {

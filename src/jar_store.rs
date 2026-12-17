@@ -111,6 +111,12 @@ const ONLINE_JARS: [(&str, &str); 3] = [
     ("cis-map-1.0.0.jar", "cis-map-1.0.0.jar"),
     ("cl-base-server-1.0.0.jar", "np4-base-server-1.0.0.jar"),
 ];
+const ONLINE_UPGRADE_JARS: [(&str, &str); 4] = [
+    ("cis-server-1.0.0.jar", "cis-server-1.0.0.jar"),
+    ("cis-map-1.0.0.jar", "cis-map-1.0.0.jar"),
+    ("cis-k8s-1.0.0.jar", "cis-k8s-1.0.0.jar"),
+    ("cl-base-server-1.0.0.jar", "np4-base-server-1.0.0.jar"),
+];
 static ONLINE_RUNNING: AtomicBool = AtomicBool::new(false);
 static ONLINE_JOB: Mutex<Option<String>> = Mutex::new(None);
 struct OnlineGuard;
@@ -120,12 +126,25 @@ impl Drop for OnlineGuard {
     }
 }
 
-async fn online_status(State(state): State<AppState>) -> Json<Option<JobProgress>> {
+pub(crate) fn is_online_running() -> bool {
+    ONLINE_RUNNING.load(Ordering::Acquire)
+}
+
+pub(crate) fn current_online_job(state: &AppState) -> Option<JobProgress> {
     let id = ONLINE_JOB.lock().expect("online jar job").clone();
-    Json(id.and_then(|id| state.jobs.get(&id)))
+    id.and_then(|id| state.jobs.get(&id))
+}
+
+async fn online_status(State(state): State<AppState>) -> Json<Option<JobProgress>> {
+    Json(current_online_job(&state))
 }
 
 async fn online_start(State(state): State<AppState>) -> Result<Json<JobProgress>, AppError> {
+    if crate::jar_upgrade::is_upgrading() {
+        return Err(AppError::conflict(
+            "JAR 升级正在执行，暂时不能在线获取并覆盖上传目录",
+        ));
+    }
     if ONLINE_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -152,6 +171,36 @@ async fn online_start(State(state): State<AppState>) -> Result<Json<JobProgress>
     Ok(Json(job))
 }
 
+pub(crate) async fn start_online_fetch_incoming(state: AppState) -> Result<JobProgress, AppError> {
+    if crate::jar_upgrade::is_upgrading() {
+        return Err(AppError::conflict(
+            "JAR 升级正在执行，暂时不能在线更新待发布 JAR",
+        ));
+    }
+    if ONLINE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(AppError::conflict("正在在线获取 JAR，请等待当前任务完成"));
+    }
+    let guard = OnlineGuard;
+    let job = state.jobs.create();
+    *ONLINE_JOB.lock().expect("online jar job") = Some(job.id.clone());
+    let id = job.id.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let staging =
+            crate::jar_upgrade::incoming_dir().join(format!(".online-{}", Uuid::new_v4()));
+        let result = fetch_incoming_only(&state, &id, &staging).await;
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        match result {
+            Ok(message) => state.jobs.finish_ok(&id, &message),
+            Err(error) => state.jobs.finish_err(&id, &error.to_string()),
+        }
+    });
+    Ok(job)
+}
+
 fn content_length(headers: &str) -> Option<u64> {
     // Reset at every response (redirects/proxy CONNECT may precede the final one).
     let mut length = None;
@@ -174,6 +223,8 @@ async fn download_jar(
     remote_name: &str,
     path: &Path,
     index: usize,
+    total_jars: usize,
+    step: u64,
 ) -> Result<(), AppError> {
     let headers = path.with_extension("headers");
     let url = format!("https://soft.cangling.cn:22002/software/np4-jars/latest/{remote_name}");
@@ -229,9 +280,9 @@ async fn download_jar(
             .and_then(|h| content_length(&h));
         let part = total
             .filter(|t| *t > 0)
-            .map(|t| received.saturating_mul(250) / t)
+            .map(|t| received.saturating_mul(step) / t)
             .unwrap_or(0)
-            .min(249);
+            .min(step.saturating_sub(1));
         let size = match total {
             Some(total) => format!(
                 "{:.1} / {:.1} MiB",
@@ -243,8 +294,8 @@ async fn download_jar(
         state.jobs.set(
             id,
             "jar-download",
-            &format!("下载 {}/3：{remote_name} · {size}", index + 1),
-            index as u64 * 250 + part,
+            &format!("下载 {}/{total_jars}：{remote_name} · {size}", index + 1),
+            index as u64 * step + part,
             1000,
         );
         if received > MAX_JAR_BYTES {
@@ -281,7 +332,7 @@ async fn download_jar(
         id,
         "jar-verify",
         &format!("校验 {remote_name} 的 JAR 内容…"),
-        (index as u64 + 1) * 250,
+        (index as u64 + 1) * step,
         1000,
     );
     validate_downloaded_jar(path).await
@@ -310,7 +361,16 @@ async fn fetch_and_sync(
 ) -> Result<String, AppError> {
     tokio::fs::create_dir_all(staging).await?;
     for (index, (remote, local)) in ONLINE_JARS.iter().enumerate() {
-        download_jar(state, id, remote, &staging.join(local), index).await?;
+        download_jar(
+            state,
+            id,
+            remote,
+            &staging.join(local),
+            index,
+            ONLINE_JARS.len(),
+            250,
+        )
+        .await?;
     }
     let files: Vec<String> = ONLINE_JARS
         .iter()
@@ -332,6 +392,44 @@ async fn fetch_and_sync(
         })?;
         Ok(format!(
             "在线获取 3 个 JAR 完成；{summary}。重启工作负载后加载新 JAR。"
+        ))
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
+}
+
+async fn fetch_incoming_only(
+    state: &AppState,
+    id: &str,
+    staging: &Path,
+) -> Result<String, AppError> {
+    tokio::fs::create_dir_all(staging).await?;
+    for (index, (remote, local)) in ONLINE_UPGRADE_JARS.iter().enumerate() {
+        download_jar(
+            state,
+            id,
+            remote,
+            &staging.join(local),
+            index,
+            ONLINE_UPGRADE_JARS.len(),
+            250,
+        )
+        .await?;
+    }
+    let files: Vec<String> = ONLINE_UPGRADE_JARS
+        .iter()
+        .map(|(_, local)| local.to_string())
+        .collect();
+    let staging = staging.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let incoming = crate::jar_upgrade::incoming_dir();
+        std::fs::create_dir_all(&incoming)?;
+        for name in &files {
+            atomic_copy(&staging.join(name), &incoming.join(name))?;
+        }
+        Ok(format!(
+            "已在线更新 {} 个待发布 JAR，请检查环境或点击“执行升级”更新容器",
+            files.len()
         ))
     })
     .await

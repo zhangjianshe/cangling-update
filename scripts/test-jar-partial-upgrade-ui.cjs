@@ -21,6 +21,8 @@ vm.runInContext(html.slice(start, html.indexOf('    function watchJarUpgrade(', 
 const partial = { ready: true, upgrading: false, eligible_targets: 1, incoming_dir: '/test', script: '/test/upgrade.sh', files: [{ name: 'cis-server-1.0.0.jar', present: true }], nodes: [{ name: 'business', ok: true, targets: [{ jar: 'cis-server-1.0.0.jar', container: 'app' }] }, { name: 'GPU <script>', ok: false, message: 'SSH failed <img>', targets: [] }] };
 context.drawJarUpgrade(partial);
 let rendered = $('#main').innerHTML;
+assert.match(rendered, /id="btn-jar-online"[^>]*>在线更新/);
+assert.doesNotMatch(rendered, /修复 NFS 权限问题|共享存储修复|btn-jar-repair-storage/);
 assert.match(rendered, /id="btn-jar-run" >执行升级/);
 assert.match(rendered, /跳过（检查失败）/);
 assert.match(rendered, /GPU &lt;script&gt;/);
@@ -30,6 +32,7 @@ context.drawJarUpgrade({ ...partial, ready: false, eligible_targets: 0 });
 assert.match($('#main').innerHTML, /id="btn-jar-run" disabled/);
 context.drawJarUpgrade({ ...partial, upgrading: true });
 assert.match($('#main').innerHTML, /id="btn-jar-run" disabled/);
+assert.match($('#main').innerHTML, /id="btn-jar-online"[^>]*disabled/);
 (async () => {
   status = partial; await context.runJarUpgrade();
   assert.equal(posts, 1); assert.equal(watched, 'job'); assert.match(confirmation, /1 个匹配目标/); assert.match(confirmation, /GPU <script>/); assert.match(confirmation, /将跳过/);
