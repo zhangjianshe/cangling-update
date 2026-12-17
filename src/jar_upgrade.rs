@@ -404,7 +404,9 @@ fn discover_remote_jar_targets(
     const SCRIPT: &str = r#"set -eu
 for c in $(docker ps --format '{{.Names}}'); do
   source=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/app.jar"}}{{.Source}}{{end}}{{end}}' "$c")
-  [ -n "$source" ] && printf '%s|%s\n' "$c" "$source"
+  if [ -n "$source" ]; then
+    printf '%s|%s\n' "$c" "$source"
+  fi
 done
 "#;
     let destination = format!("{username}@{host}");
@@ -412,6 +414,8 @@ done
         .args([
             "-p",
             &port.to_string(),
+            "-o",
+            "LogLevel=ERROR",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -1054,6 +1058,8 @@ echo "已切换为 $EXPECTED_CIFS，写入验证通过，已更新半小时检�
     let destination = format!("root@{host}");
     let mut child = Command::new("ssh")
         .args([
+            "-o",
+            "LogLevel=ERROR",
             "-o",
             "BatchMode=yes",
             "-o",

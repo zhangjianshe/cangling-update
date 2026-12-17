@@ -112,10 +112,7 @@ async fn start(
                 )
             };
             match deploy(&s, &host, &master, &id, &mut progress).await {
-                Ok(version) => results.push(format!(
-                    "✓ {}（{}）：已部署 v{version}，已注册到主节点",
-                    host.name, host.host
-                )),
+                Ok(summary) => results.push(format!("✓ {}（{}）：{summary}", host.name, host.host)),
                 Err(error) => {
                     failed += 1;
                     results.push(format!(
@@ -352,7 +349,7 @@ async fn deploy(
     let result = async {
         progress(&format!("传输 {} 程序", arch.label()));
         upload(s, h, &file, &remote).await?;
-        progress("校验程序、备份并安装 worker 服务");
+        progress("检测现有服务状态，按实际路径更新或全新安装 worker 服务");
         let script = install_script(
             &remote,
             master,
@@ -364,9 +361,12 @@ async fn deploy(
         let output = run(s, h, &script, 180).await?;
         let node = value(&output, "CK_NODE_ID=")
             .ok_or_else(|| AppError::bad("安装后未获得工作节点 ID"))?;
+        let action = value(&output, "CK_ACTION=").unwrap_or("installed");
+        let target = value(&output, "CK_TARGET=").unwrap_or("/opt/cangling-update/cangling-update");
         uuid::Uuid::parse_str(node).map_err(|_| AppError::bad("工作节点 ID 无效"))?;
         progress("等待工作节点注册到当前主节点（最多 45 秒）");
         let started = chrono::Utc::now();
+        let ver = env!("CARGO_PKG_VERSION");
         for _ in 0..45 {
             let online = {
                 let db = s.db.lock().map_err(|_| AppError::internal("db lock"))?;
@@ -384,7 +384,7 @@ async fn deploy(
                 .ok()
                 .is_some_and(|(role, v, last)| {
                     role == "worker"
-                        && binaries::strip_v(&v) == env!("CARGO_PKG_VERSION")
+                        && binaries::strip_v(&v) == ver
                         && chrono::DateTime::parse_from_rfc3339(&last).is_ok_and(|t| {
                             t.with_timezone(&chrono::Utc) >= started
                                 && (0..=20).contains(
@@ -394,7 +394,12 @@ async fn deploy(
                 })
             };
             if online {
-                return Ok(env!("CARGO_PKG_VERSION").to_string());
+                let summary = if action == "updated" {
+                    format!("已更新现有服务至 v{ver}（{target}）并重启，已注册到主节点")
+                } else {
+                    format!("已安装工作节点 v{ver}（{target}），已注册到主节点")
+                };
+                return Ok(summary);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -424,8 +429,10 @@ fn install_script(
         quote(checksum)
     ) + r#"set -eu
 umask 077
-app=/opt/cangling-update
+unset CANGLING_HOME CANGLING_ROLE CANGLING_PORT CANGLING_BIND CANGLING_MASTER CANGLING_CLUSTER_TOKEN CANGLING_IMAGES_DIR CANGLING_DISCOVERY_PORT CANGLING_TUNNEL_ENABLED CANGLING_TUNNEL_MAX_CONNECTIONS CANGLING_TUNNEL_IDLE_SECS
+default_app=/opt/cangling-update
 unit=/etc/systemd/system/cangling-update.service
+bin_link=/usr/local/bin/cangling-update
 trap 'rm -rf -- "$stage"' EXIT
 test "$(sha256sum "$stage/candidate" | cut -d ' ' -f 1)" = "$checksum" || { echo '传输后 SHA-256 校验失败' >&2; exit 1; }
 chmod 700 "$stage/candidate"
@@ -433,40 +440,247 @@ actual=$("$stage/candidate" version)
 test "$actual" = "$expected" || { echo "程序版本不匹配：$actual；主节点 $expected，请先准备同版本程序" >&2; exit 1; }
 exec_line=$(systemctl show -p ExecStart --value cangling-update 2>/dev/null || true)
 env_line=$(systemctl show -p Environment --value cangling-update 2>/dev/null || true)
+frag_path=$(systemctl show -p FragmentPath --value cangling-update 2>/dev/null || true)
 if printf '%s %s' "$exec_line" "$env_line" | grep -Eq -- '--role[=[:space:]]+master|CANGLING_ROLE=master'; then echo '目标已有 master 服务，不能改为 worker' >&2; exit 1; fi
 if [ -n "$exec_line" ]; then
- case "$exec_line" in *'/opt/cangling-update/cangling-update'*) ;; *) echo '目标服务使用自定义安装目录，请通过现有服务升级' >&2; exit 1;; esac
- case "$exec_line $env_line" in *'--data-dir'*|*'CANGLING_HOME'*) echo '已有服务使用自定义数据目录，请通过现有服务升级' >&2; exit 1;; esac
  if printf '%s %s' "$exec_line" "$env_line" | grep -Eq -- '--role[=[:space:]]+worker|CANGLING_ROLE=worker'; then
   case "$exec_line $env_line" in *"$token"*) ;; *) echo '目标 worker 属于其他集群，未覆盖其配置' >&2; exit 1;; esac
  fi
 fi
-mkdir -p "$app/config" "$app/backups"
-backup="$app/backups/worker-deploy-$job"
+deploy_action=installed
+app="$default_app"
+target_exe="$default_app/cangling-update"
+existing_exe=""
+cfg_bind=0.0.0.0
+cfg_port=5400
+cfg_images_dir=""
+cfg_data_dir=""
+cfg_discovery_port=""
+cfg_tunnel_disabled=0
+cfg_tunnel_max=""
+cfg_tunnel_idle=""
+if [ -n "$exec_line" ]; then
+ unit_exec_line=""
+ if [ -n "$frag_path" ] && [ -f "$frag_path" ]; then
+  unit_exec_line=$(grep -E '^[[:space:]]*ExecStart=' "$frag_path" | tail -n 1 || true)
+ elif [ -f "$unit" ]; then
+  unit_exec_line=$(grep -E '^[[:space:]]*ExecStart=' "$unit" | tail -n 1 || true)
+ fi
+ parsed=$(PARSE_EXEC="$exec_line" PARSE_ENV="$env_line" PARSE_UNIT_LINE="$unit_exec_line" awk '
+  function unquote(s,  q) {
+   if (length(s) >= 2) {
+    q = substr(s, 1, 1)
+    if ((q == "\"" || q == "\x27") && substr(s, length(s), 1) == q) {
+     s = substr(s, 2, length(s) - 2)
+     if (q == "\"") gsub(/\\"/, "\"", s)
+    }
+   }
+   return s
+  }
+  function tokenize(str, arr,  n, i, len, c, q, tok, esc) {
+   n = 0; i = 1; len = length(str); tok = ""; q = ""; esc = 0
+   while (i <= len) {
+    c = substr(str, i, 1)
+    if (esc) { tok = tok c; esc = 0; i++; continue }
+    if (q == "") {
+     if (c ~ /[[:space:]]/) {
+      if (tok != "") { arr[++n] = tok; tok = "" }
+     } else if (c == "\"" || c == "\x27") {
+      q = c
+     } else if (c == "\\") {
+      esc = 1
+     } else {
+      tok = tok c
+     }
+    } else if (q == "\"") {
+     if (c == "\\") { esc = 1 }
+     else if (c == "\"") { q = "" }
+     else { tok = tok c }
+    } else if (q == "\x27") {
+     if (c == "\x27") { q = "" }
+     else { tok = tok c }
+    }
+    i++
+   }
+   if (tok != "") arr[++n] = tok
+   return n
+  }
+  BEGIN {
+   env_str = ENVIRON["PARSE_ENV"]
+   exec_str = ENVIRON["PARSE_EXEC"]
+   unit_line = ENVIRON["PARSE_UNIT_LINE"]
+   ne = tokenize(env_str, env_toks)
+   for (i = 1; i <= ne; i++) {
+    eq = index(env_toks[i], "=")
+    if (eq > 1) {
+     k = substr(env_toks[i], 1, eq - 1)
+     v = unquote(substr(env_toks[i], eq + 1))
+     if (k == "CANGLING_BIND") bind = v
+     else if (k == "CANGLING_PORT") port = v
+     else if (k == "CANGLING_IMAGES_DIR") images_dir = v
+     else if (k == "CANGLING_HOME") data_dir = v
+     else if (k == "CANGLING_DISCOVERY_PORT") discovery_port = v
+     else if (k == "CANGLING_TUNNEL_ENABLED") tunnel_env = tolower(v)
+     else if (k == "CANGLING_TUNNEL_MAX_CONNECTIONS") tunnel_max = v
+     else if (k == "CANGLING_TUNNEL_IDLE_SECS") tunnel_idle = v
+    }
+   }
+   exe = ""
+   arg_source = ""
+   if (unit_line != "") {
+    arg_source = unit_line
+    sub(/^[[:space:]]*ExecStart=[-@+:!|]*/, "", arg_source)
+   } else if (index(exec_str, "path=") > 0 && index(exec_str, " ; ") > 0) {
+    tmp = exec_str
+    sub(/^.*path=/, "", tmp)
+    sub(/ ; .*$/, "", tmp)
+    exe = tmp
+    if (index(exec_str, "argv[]=") > 0) {
+     tmp2 = exec_str
+     sub(/^.*argv\[\]=/, "", tmp2)
+     sub(/ ; .*$/, "", tmp2)
+     if (substr(tmp2, 1, length(exe)) == exe) {
+      arg_source = substr(tmp2, length(exe) + 1)
+     } else {
+      arg_source = tmp2
+     }
+    }
+   } else {
+    arg_source = exec_str
+   }
+   na = tokenize(arg_source, toks)
+   start_idx = 1
+   if (exe == "" && na >= 1) {
+    exe = toks[1]
+    start_idx = 2
+   }
+   has_service_flags = 0
+   has_tunnel_flag = 0
+   for (i = start_idx; i <= na; i++) {
+    t = toks[i]
+    if (t == "--bind" && i < na) { bind = toks[++i] }
+    else if (index(t, "--bind=") == 1) { bind = substr(t, 8) }
+    else if (t == "--port" && i < na) { port = toks[++i] }
+    else if (index(t, "--port=") == 1) { port = substr(t, 8) }
+    else if (t == "--images-dir" && i < na) { images_dir = toks[++i] }
+    else if (index(t, "--images-dir=") == 1) { images_dir = substr(t, 14) }
+    else if (t == "--data-dir" && i < na) { data_dir = toks[++i] }
+    else if (index(t, "--data-dir=") == 1) { data_dir = substr(t, 12) }
+    else if (t == "--discovery-port" && i < na) { discovery_port = toks[++i]; has_service_flags = 1 }
+    else if (index(t, "--discovery-port=") == 1) { discovery_port = substr(t, 18); has_service_flags = 1 }
+    else if (t == "--tunnel-enabled") { has_tunnel_flag = 1 }
+    else if (t == "--tunnel-max-connections" && i < na) { tunnel_max = toks[++i]; has_service_flags = 1 }
+    else if (index(t, "--tunnel-max-connections=") == 1) { tunnel_max = substr(t, 26); has_service_flags = 1 }
+    else if (t == "--tunnel-idle-secs" && i < na) { tunnel_idle = toks[++i]; has_service_flags = 1 }
+    else if (index(t, "--tunnel-idle-secs=") == 1) { tunnel_idle = substr(t, 20); has_service_flags = 1 }
+   }
+   tunnel_disabled = 0
+   if (tunnel_env == "false" || tunnel_env == "0" || tunnel_env == "no") tunnel_disabled = 1
+   if (has_service_flags && !has_tunnel_flag) tunnel_disabled = 1
+   printf "EXE=%s\n", exe
+   printf "BIND=%s\n", bind
+   printf "PORT=%s\n", port
+   printf "IMAGES_DIR=%s\n", images_dir
+   printf "DATA_DIR=%s\n", data_dir
+   printf "DISCOVERY_PORT=%s\n", discovery_port
+   printf "TUNNEL_DISABLED=%d\n", tunnel_disabled
+   printf "TUNNEL_MAX=%s\n", tunnel_max
+   printf "TUNNEL_IDLE=%s\n", tunnel_idle
+  }
+ ')
+ while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  k=${line%%=*}
+  v=${line#*=}
+  case "$k" in
+   EXE) existing_exe=$v ;;
+   BIND) [ -z "$v" ] || cfg_bind=$v ;;
+   PORT) [ -z "$v" ] || cfg_port=$v ;;
+   IMAGES_DIR) cfg_images_dir=$v ;;
+   DATA_DIR) cfg_data_dir=$v ;;
+   DISCOVERY_PORT) cfg_discovery_port=$v ;;
+   TUNNEL_DISABLED) cfg_tunnel_disabled=$v ;;
+   TUNNEL_MAX) cfg_tunnel_max=$v ;;
+   TUNNEL_IDLE) cfg_tunnel_idle=$v ;;
+  esac
+ done <<EOF
+$parsed
+EOF
+ use_existing=0
+ case "$existing_exe" in
+  "$stage"/*|"") use_existing=0 ;;
+  /*)
+   if [ -e "$existing_exe" ] || [ -L "$existing_exe" ]; then
+    resolved_exe=$(readlink -f "$existing_exe" 2>/dev/null || printf '%s' "$existing_exe")
+    [ -z "$resolved_exe" ] || existing_exe="$resolved_exe"
+   fi
+   existing_dir=$(dirname "$existing_exe")
+   if [ -f "$existing_exe" ] || { [ -n "$cfg_data_dir" ] && [ -d "$cfg_data_dir" ]; } || [ -d "$existing_dir/config" ]; then
+    use_existing=1
+   fi
+   ;;
+ esac
+ if [ "$use_existing" = 1 ]; then
+  deploy_action=updated
+  target_exe="$existing_exe"
+  app=$(dirname "$target_exe")
+ else
+  deploy_action=installed
+  app="$default_app"
+  target_exe="$default_app/cangling-update"
+  cfg_bind=0.0.0.0
+  cfg_port=5400
+  cfg_images_dir=""
+  cfg_data_dir=""
+  cfg_discovery_port=""
+  cfg_tunnel_disabled=0
+  cfg_tunnel_max=""
+  cfg_tunnel_idle=""
+ fi
+fi
+case "$cfg_bind" in ""|127.*|localhost|::1|"[::1]") cfg_bind=0.0.0.0 ;; esac
+case "$cfg_port" in
+ ""|*[!0-9]*) cfg_port=5400 ;;
+ *) if [ "$cfg_port" -lt 1 ] || [ "$cfg_port" -gt 65535 ]; then cfg_port=5400; fi ;;
+esac
+if [ -n "$cfg_data_dir" ]; then
+ config_dir="$cfg_data_dir"
+else
+ config_dir="$app/config"
+fi
+mkdir -p "$app" "$config_dir"
+case "$app" in
+ /bin|/sbin|/usr/bin|/usr/sbin|/usr/local/bin|/usr/local/sbin) backup_base="$config_dir/backups" ;;
+ *) backup_base="$app/backups" ;;
+esac
+mkdir -p "$backup_base"
+backup="$backup_base/worker-deploy-$job"
 mkdir -p "$backup"; chmod 700 "$backup"
 was_active=0; systemctl is-active --quiet cangling-update && was_active=1 || true
 was_enabled=0; systemctl is-enabled --quiet cangling-update && was_enabled=1 || true
-[ ! -f "$app/cangling-update" ] || cp -p "$app/cangling-update" "$backup/cangling-update"
+[ ! -f "$target_exe" ] || cp -p "$target_exe" "$backup/cangling-update"
 [ ! -f "$unit" ] || cp -p "$unit" "$backup/service"
 changed=0
+bin_link_moved=0
 firewall_runtime_added=0
 firewall_permanent_added=0
 rollback() {
  status=$?
  if [ "$status" != 0 ] && [ "$changed" = 1 ]; then
   systemctl stop cangling-update >/dev/null 2>&1 || true
-  if [ -f "$backup/cangling-update" ]; then cp -p "$backup/cangling-update" "$app/.rollback-$job"; mv -f "$app/.rollback-$job" "$app/cangling-update"; else rm -f "$app/cangling-update"; fi
+  if [ -f "$backup/cangling-update" ]; then cp -p "$backup/cangling-update" "$app/.rollback-$job"; mv -f "$app/.rollback-$job" "$target_exe"; else rm -f "$target_exe"; fi
+  if [ "$bin_link_moved" = 1 ] && [ -f "$backup/usr-local-bin" ]; then rm -f "$bin_link"; cp -p "$backup/usr-local-bin" "$bin_link"; fi
   if [ -f "$backup/service" ]; then cp -p "$backup/service" "$unit"; else rm -f "$unit"; fi
-  if [ -f "$backup/config/cangling.db" ]; then rm -f "$app/config/cangling.db-wal" "$app/config/cangling.db-shm"; fi
-  if [ -d "$backup/config" ]; then cp -Rp "$backup/config/." "$app/config/"; fi
-  if [ "$firewall_runtime_added" = 1 ]; then firewall-cmd --remove-port=5400/tcp >/dev/null 2>&1 || true; fi
-  if [ "$firewall_permanent_added" = 1 ]; then firewall-cmd --permanent --remove-port=5400/tcp >/dev/null 2>&1 || true; fi
+  if [ -f "$backup/config/cangling.db" ]; then rm -f "$config_dir/cangling.db-wal" "$config_dir/cangling.db-shm"; fi
+  if [ -d "$backup/config" ]; then cp -Rp "$backup/config/." "$config_dir/"; fi
+  if [ "$firewall_runtime_added" = 1 ]; then firewall-cmd --remove-port="$cfg_port/tcp" >/dev/null 2>&1 || true; fi
+  if [ "$firewall_permanent_added" = 1 ]; then firewall-cmd --permanent --remove-port="$cfg_port/tcp" >/dev/null 2>&1 || true; fi
   systemctl daemon-reload >/dev/null 2>&1 || true
   if [ "$was_enabled" = 0 ]; then systemctl disable cangling-update >/dev/null 2>&1 || true; fi
   if [ "$was_active" = 1 ]; then systemctl start cangling-update >/dev/null 2>&1 || true; fi
   echo "安装失败，已尝试恢复原服务；备份位于 $backup" >&2
  fi
- rm -f "$app/.worker-$job"
+ rm -f "$app/.worker-$job" "$app/.rollback-$job"
  rm -rf -- "$stage"
  exit "$status"
 }
@@ -475,23 +689,45 @@ install -m 0755 "$stage/candidate" "$app/.worker-$job"
 changed=1
 systemctl stop cangling-update >/dev/null 2>&1 || { [ "$was_active" = 0 ] || exit 1; }
 mkdir -p "$backup/config"
-find "$app/config" -maxdepth 1 -type f -exec cp -p {} "$backup/config/" \;
-mv -f "$app/.worker-$job" "$app/cangling-update"
-"$app/cangling-update" --bind 0.0.0.0 --port 5400 --role worker --master "$master" --cluster-token "$token" install-service >/dev/null
-if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
- if ! firewall-cmd --permanent --query-port=5400/tcp >/dev/null; then firewall-cmd --permanent --add-port=5400/tcp >/dev/null; firewall_permanent_added=1; fi
- if ! firewall-cmd --query-port=5400/tcp >/dev/null; then firewall-cmd --add-port=5400/tcp >/dev/null; firewall_runtime_added=1; fi
+find "$config_dir" -maxdepth 1 -type f -exec cp -p {} "$backup/config/" \;
+mv -f "$app/.worker-$job" "$target_exe"
+if [ -e "$bin_link" ] && [ ! -L "$bin_link" ]; then
+ canon_link=$(readlink -f "$bin_link" 2>/dev/null || printf '%s' "$bin_link")
+ canon_target=$(readlink -f "$target_exe" 2>/dev/null || printf '%s' "$target_exe")
+ if [ "$canon_link" != "$canon_target" ]; then
+  cp -p "$bin_link" "$backup/usr-local-bin"
+  rm -f "$bin_link"
+  bin_link_moved=1
+ fi
 fi
-systemctl restart cangling-update
+set -- --bind "$cfg_bind" --port "$cfg_port" --role worker --master "$master" --cluster-token "$token"
+[ -z "$cfg_images_dir" ] || set -- "$@" --images-dir "$cfg_images_dir"
+[ -z "$cfg_data_dir" ] || set -- "$@" --data-dir "$cfg_data_dir"
+[ -z "$cfg_discovery_port" ] || set -- "$@" --discovery-port "$cfg_discovery_port"
+[ -z "$cfg_tunnel_max" ] || set -- "$@" --tunnel-max-connections "$cfg_tunnel_max"
+[ -z "$cfg_tunnel_idle" ] || set -- "$@" --tunnel-idle-secs "$cfg_tunnel_idle"
+if [ "$cfg_tunnel_disabled" = 1 ]; then
+ CANGLING_TUNNEL_ENABLED=false "$target_exe" "$@" install-service >/dev/null
+else
+ "$target_exe" "$@" install-service >/dev/null
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+ if ! firewall-cmd --permanent --query-port="$cfg_port/tcp" >/dev/null; then firewall-cmd --permanent --add-port="$cfg_port/tcp" >/dev/null; firewall_permanent_added=1; fi
+ if ! firewall-cmd --query-port="$cfg_port/tcp" >/dev/null; then firewall-cmd --add-port="$cfg_port/tcp" >/dev/null; firewall_runtime_added=1; fi
+fi
+systemctl is-active --quiet cangling-update || systemctl restart cangling-update
 systemctl is-active --quiet cangling-update
 attempt=0
-while [ ! -s "$app/config/node-id" ]; do
+while [ ! -s "$config_dir/node-id" ]; do
  attempt=$((attempt + 1))
  [ "$attempt" -lt 30 ] || { echo '服务启动后未生成节点 ID，请检查服务日志' >&2; exit 1; }
  systemctl is-active --quiet cangling-update
  sleep 1
 done
-printf 'CK_NODE_ID=%s\n' "$(cat "$app/config/node-id")"
+printf 'CK_ACTION=%s\n' "$deploy_action"
+printf 'CK_TARGET=%s\n' "$target_exe"
+printf 'CK_PORT=%s\n' "$cfg_port"
+printf 'CK_NODE_ID=%s\n' "$(cat "$config_dir/node-id")"
 "#
 }
 
@@ -536,15 +772,31 @@ mod tests {
         std::fs::write(dir.join("service"), "original-service").unwrap();
         let candidate = r#"#!/bin/sh
 if [ "$1" = version ]; then echo v1.2.3; exit 0; fi
+printf '%s\n' "$0" > "$WORKER_TEST_DIR/invoked_exe"
+printf '%s\n' "$*" > "$WORKER_TEST_DIR/invoked_args"
 if [ "$WORKER_TEST_FAIL" = 1 ]; then echo 'injected installation failure' >&2; exit 9; fi
-mkdir -p "$WORKER_TEST_APP/config"
-printf 'c90cac38-d694-4d27-8bce-b5f23784c7d7\n' > "$WORKER_TEST_APP/config/node-id"
+cfg=""
+prev=""
+for a in "$@"; do
+ if [ "$prev" = "--data-dir" ]; then cfg="$a"; prev=""; continue; fi
+ case "$a" in --data-dir) prev="--data-dir";; --data-dir=*) cfg="${a#--data-dir=}";; esac
+done
+if [ -z "$cfg" ]; then cfg="$(dirname "$0")/config"; fi
+mkdir -p "$cfg"
+if [ ! -s "$cfg/node-id" ]; then
+ printf 'c90cac38-d694-4d27-8bce-b5f23784c7d7\n' > "$cfg/node-id"
+fi
 "#;
         std::fs::write(stage.join("candidate"), candidate).unwrap();
         let checksum = format!("{:x}", Sha256::digest(candidate.as_bytes()));
         let systemctl = r#"#!/bin/sh
 case "$1" in
- show) case "$3" in ExecStart) printf '%s\n' "$WORKER_TEST_EXEC";; esac; exit 0;;
+ show)
+  case "$3" in
+   ExecStart) printf '%s\n' "$WORKER_TEST_EXEC";;
+   Environment) printf '%s\n' "${WORKER_TEST_ENV:-}";;
+  esac
+  exit 0;;
  is-active) test -f "$WORKER_TEST_APP/active"; exit $?;;
  is-enabled) exit 1;;
  start|restart) touch "$WORKER_TEST_APP/active";;
@@ -567,12 +819,19 @@ exit 0
             &checksum,
         )
         .replace(
-            "app=/opt/cangling-update",
-            &format!("app={}", quote(app.to_str().unwrap())),
+            "default_app=/opt/cangling-update",
+            &format!("default_app={}", quote(app.to_str().unwrap())),
         )
         .replace(
             "unit=/etc/systemd/system/cangling-update.service",
             &format!("unit={}", quote(dir.join("service").to_str().unwrap())),
+        )
+        .replace(
+            "bin_link=/usr/local/bin/cangling-update",
+            &format!(
+                "bin_link={}",
+                quote(dir.join("usr-local-bin-cangling-update").to_str().unwrap())
+            ),
         );
         let mut c = std::process::Command::new("sh");
         c.arg("-s")
@@ -580,6 +839,7 @@ exit 0
                 "PATH",
                 format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
             )
+            .env("WORKER_TEST_DIR", &dir)
             .env("WORKER_TEST_APP", &app)
             .env("WORKER_TEST_FAIL", if fail { "1" } else { "0" })
             .env("WORKER_TEST_EXEC", existing)
@@ -645,5 +905,135 @@ exit 0
             );
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+    #[test]
+    fn installer_updates_custom_install_dir_and_custom_data_dir_in_place() {
+        let base =
+            std::env::temp_dir().join(format!("cangling-custom-dir-{}", uuid::Uuid::new_v4()));
+        let custom_app = base.join("custom-install");
+        let custom_data = base.join("custom-data");
+        let custom_images = base.join("custom-images");
+        std::fs::create_dir_all(&custom_app).unwrap();
+        std::fs::create_dir_all(&custom_data).unwrap();
+        std::fs::create_dir_all(&custom_images).unwrap();
+        let custom_exe = custom_app.join("cangling-update-linux-amd64");
+        std::fs::write(&custom_exe, "old-custom-binary").unwrap();
+        std::fs::write(custom_data.join("cangling.db"), "existing-sqlite").unwrap();
+        std::fs::write(
+            custom_data.join("node-id"),
+            "11111111-2222-4333-8444-555555555555\n",
+        )
+        .unwrap();
+        let exec = format!(
+            "{{ path={} ; argv[]={} --bind 127.0.0.1 --port 5412 --images-dir {} --data-dir {} --role standalone ; ignore_errors=no }}",
+            custom_exe.display(),
+            custom_exe.display(),
+            custom_images.display(),
+            custom_data.display()
+        );
+        let (dir, out) = sandbox(false, &exec);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("CK_ACTION=updated"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("CK_TARGET={}", custom_exe.display())),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("CK_NODE_ID=11111111-2222-4333-8444-555555555555"),
+            "{stdout}"
+        );
+        // Custom binary updated in place; default /opt/cangling-update binary untouched
+        assert!(std::fs::read_to_string(&custom_exe)
+            .unwrap()
+            .contains("v1.2.3"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("app/cangling-update")).unwrap(),
+            "original-binary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(custom_data.join("cangling.db")).unwrap(),
+            "existing-sqlite"
+        );
+        let invoked_args = std::fs::read_to_string(dir.join("invoked_args")).unwrap();
+        assert!(
+            invoked_args.contains("--bind 0.0.0.0 --port 5412 --role worker"),
+            "{invoked_args}"
+        );
+        assert!(
+            invoked_args.contains(&format!("--data-dir {}", custom_data.display())),
+            "{invoked_args}"
+        );
+        assert!(
+            invoked_args.contains(&format!("--images-dir {}", custom_images.display())),
+            "{invoked_args}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn installer_falls_back_to_fresh_install_when_stale_unit_points_to_missing_files() {
+        let missing_exec =
+            "{ path=/nonexistent-cangling-dir/cangling-update ; argv[]=/nonexistent-cangling-dir/cangling-update --role standalone ; ignore_errors=no }";
+        let (dir, out) = sandbox(false, missing_exec);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("CK_ACTION=installed"), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "CK_TARGET={}",
+                dir.join("app/cangling-update").display()
+            )),
+            "{stdout}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn installer_resolves_symlink_exec_and_cleans_regular_bin_link_conflict() {
+        let base =
+            std::env::temp_dir().join(format!("cangling-symlink-dir-{}", uuid::Uuid::new_v4()));
+        let real_app = base.join("real-app");
+        std::fs::create_dir_all(real_app.join("config")).unwrap();
+        let real_exe = real_app.join("cangling-update");
+        std::fs::write(&real_exe, "old-real-binary").unwrap();
+        std::fs::write(
+            real_app.join("config/node-id"),
+            "22222222-3333-4444-8555-666666666666\n",
+        )
+        .unwrap();
+        let symlink_exe = base.join("linked-cangling-update");
+        std::os::unix::fs::symlink(&real_exe, &symlink_exe).unwrap();
+        let exec = format!("{} --role standalone", symlink_exe.display());
+        let (dir, out) = sandbox(false, &exec);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("CK_ACTION=updated"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("CK_TARGET={}", real_exe.display())),
+            "{stdout}"
+        );
+        // Symlink itself preserved; target binary updated
+        assert!(symlink_exe
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::read_to_string(&real_exe)
+            .unwrap()
+            .contains("v1.2.3"));
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
