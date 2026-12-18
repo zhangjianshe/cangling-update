@@ -5,7 +5,7 @@
 # Outputs:
 #   target/x86_64-unknown-linux-musl/release/cangling-update
 #   target/aarch64-unknown-linux-musl/release/cangling-update
-
+#
 .PHONY: build x86 arm64 release clean
 
 build:
