@@ -70,7 +70,14 @@ def bundle(refs, platforms):
     return files
 
 def export(path, refs, platforms):
-    files = bundle(refs, platforms)
+    # ctr keeps the original multi-platform index even for a single-platform export.
+    files = bundle(refs, ["linux/amd64", "linux/arm64"])
+    for image in json.loads(files["index.json"])["manifests"]:
+        for child in json.loads(files["blobs/" + image["digest"].replace(":", "/")])["manifests"]:
+            p = child["platform"]
+            if p["os"] + "/" + p["architecture"] not in platforms:
+                leaf = json.loads(files.pop("blobs/" + child["digest"].replace(":", "/")))
+                files.pop("blobs/" + leaf["config"]["digest"].replace(":", "/"))
     time.sleep(0.6)
     with tarfile.open(path, "w") as tar:
         for name, data in files.items():
@@ -111,11 +118,35 @@ if args[:4] == ["ctr", "-n", "k8s.io", "content"]:
         sys.exit(2)
     sys.exit(0)
 
-if args[:5] == ["ctr", "-n", "k8s.io", "images", "list"]:
+pin = "io.cri-containerd.pinned=pinned"
+if args[:4] == ["ctr", "-n", "k8s.io", "images"] and args[4] in ("list", "check", "label"):
     roots, files = local_content()
-    print("REF TYPE DIGEST SIZE PLATFORMS LABELS")
-    for ref, digest in roots.items():
-        print(ref, "application/vnd.oci.image.index.v1+json", digest, "1KiB", ",".join(sources[ref]), "-")
+    runtime = json.loads(state.read_text()) if state.exists() else {"images": []}
+    by_name = {row["repoTags"][0]: row for row in runtime["images"]}
+    if args[4] == "label":
+        assert args[6:] == [pin], args
+        if (state.parent / "fail-pin").exists():
+            sys.exit(1)
+        by_name[args[5]]["pinned"] = True
+        state.write_text(json.dumps(runtime))
+        print("io.cri-containerd.image=managed," + pin)
+        sys.exit(0)
+    if args[4] == "list":
+        print("REF TYPE DIGEST SIZE PLATFORMS LABELS")
+        for ref, row in by_name.items():
+            roots[ref] = row["target"]
+        for ref, digest in roots.items():
+            labels = pin if by_name.get(ref, {}).get("pinned") else "-"
+            print(ref, "application/vnd.oci.image.index.v1+json", digest, "1 KiB", native, labels)
+    else:
+        print("REF TYPE DIGEST STATUS SIZE UNPACKED")
+        for arg in args[5:]:
+            assert arg.startswith("name=="), arg
+            ref = json.loads(arg[6:])
+            if ref in by_name:
+                row = by_name[ref]
+                status = "incomplete" if row.get("incomplete") else "complete"
+                print(ref, "application/vnd.oci.image.index.v1+json", row["target"], status, "(2/2) 1 KiB/1 KiB true")
     sys.exit(0)
 
 if args[:5] == ["ctr", "-n", "k8s.io", "images", "pull"]:
@@ -138,6 +169,7 @@ if args[:5] == ["ctr", "-n", "k8s.io", "images", "pull"]:
     sys.exit(0)
 
 if args[:3] == ["crictl", "images", "--output"]:
+    (state.parent / "crictl-called").touch()
     print(state.read_text() if state.exists() else '{"images":[]}')
 elif args[:4] == ["ctr", "-n", "k8s.io", "images"]:
     operation, *params = args[4:]
@@ -152,6 +184,10 @@ elif args[:4] == ["ctr", "-n", "k8s.io", "images"]:
     if operation == "export":
         export(path, params[1:], platforms)
     elif operation == "import":
+        with state.with_suffix(".imports").open("a") as log:
+            log.write(path + "\n")
+        if (state.parent / "fail-import").exists():
+            sys.exit(9)
         failure = state.parent / "fail-next-import"
         if failure.exists():
             failure.unlink()
@@ -178,8 +214,13 @@ elif args[:4] == ["ctr", "-n", "k8s.io", "images"]:
                     p = manifest["platform"]
                     if f"{p['os']}/{p['architecture']}" in platforms:
                         ref = image["annotations"]["io.containerd.image.name"]
-                        result.append({"id": read_blob(manifest)["config"]["digest"], "repoTags": [ref]})
+                        result.append({"id": read_blob(manifest)["config"]["digest"], "repoTags": [ref],
+                                       "target": image["digest"]})
                         break
+            missing = state.parent / "omit-once"
+            if missing.exists():
+                missing.unlink()
+                result.pop()
             state.write_text(json.dumps({"images": result}))
     else:
         sys.exit(2)
@@ -294,7 +335,7 @@ def main():
                 assert status == 200 and body["job_id"] == job["job_id"], (status, body)
                 if body["status"] in ("succeeded", "partial_success", "failed"):
                     return body
-            return eventually(check)
+            return eventually(check, timeout=40)
 
         def submit(path, body, key):
             return request(base, path, body, key, api_token)
@@ -403,6 +444,8 @@ def main():
             for role in ("master", "worker"):
                 installed = json.loads((root / role / "runtime.json").read_text())
                 assert {row["repoTags"][0] for row in installed["images"]} == set(IMAGES)
+                assert all(row.get("pinned") for row in installed["images"]), installed
+                assert not (root / role / "crictl-called").exists()
 
             late_config = root / "late-worker" / "config"
             late_config.mkdir(parents=True)
@@ -422,8 +465,29 @@ def main():
             assert caught_up["status"] == "succeeded" and caught_up["nodes"][0]["status"] == "imported", caught_up
 
             selected = {**distribute, "targets": {"mode": "selected", "node_ids": [worker_id]}}
+            worker = root / "worker"
+            runtime = worker / "runtime.json"
+            imports = worker / "runtime.imports"
+            before = imports.read_text()
+            data = json.loads(runtime.read_text())
+            data["images"][0]["pinned"] = False
+            runtime.write_text(json.dumps(data))
+            (worker / "fail-pin").touch()
+            warning = poll(accepted(DISTRIBUTE, selected, "pin-warning"))
+            assert warning["status"] == "succeeded" and "防回收" in warning["nodes"][0]["warning"], warning
+            (worker / "fail-pin").unlink()
             repeated = poll(accepted(DISTRIBUTE, selected, "selected"))
             assert repeated["status"] == "succeeded" and repeated["nodes"][0]["status"] == "already_present"
+
+            assert not repeated["nodes"][0].get("warning"), repeated
+            assert imports.read_text() == before and json.loads(runtime.read_text())["images"][0]["pinned"]
+            for field, value in [("target", "sha256:" + "f" * 64), ("incomplete", True)]:
+                data = json.loads(runtime.read_text())
+                data["images"][0][field] = value
+                runtime.write_text(json.dumps(data))
+                repaired = poll(accepted(DISTRIBUTE, selected, "repair-" + field))
+                assert repaired["nodes"][0]["status"] == "imported", repaired
+                assert all(row["pinned"] for row in json.loads(runtime.read_text())["images"])
 
             mixed_path = exports / "mixed.tar"
             mixed = {"tar_path": str(mixed_path), "images": IMAGES, "platforms": ["linux/arm64", "linux/amd64"]}
@@ -437,10 +501,19 @@ def main():
             (root / "worker" / "fail-next-import").touch()
             retry_body = {"tar_path": str(exports / "pulled.tar"),
                           "targets": {"mode": "selected", "node_ids": [worker_id]}}
-            rejected = poll(accepted(DISTRIBUTE, retry_body, "fail-once"))
+            recovered = poll(accepted(DISTRIBUTE, retry_body, "fail-once"))
+            assert recovered["nodes"][0]["status"] == "imported", recovered
+            assert imports.read_text().splitlines()[-1] == imports.read_text().splitlines()[-2]
+            (worker / "fail-import").touch()
+            rejected = poll(accepted(DISTRIBUTE, selected, "persistent-failure"))
             assert rejected["status"] == "failed" and rejected["nodes"][0]["status"] == "failed", rejected
-            retried = poll(accepted(DISTRIBUTE, retry_body, "retry-failed-node"))
+            (worker / "fail-import").unlink()
+            (worker / "omit-once").touch()
+            retried = poll(accepted(DISTRIBUTE, selected, "incomplete-first-import"))
             assert retried["status"] == "succeeded" and retried["nodes"][0]["status"] == "imported", retried
+            assert imports.read_text().splitlines()[-1] == imports.read_text().splitlines()[-2]
+            assert not (worker / "crictl-called").exists()
+            assert not (worker / "runtime.pulls").exists()
 
             assert request(base, "/api/images", token=api_token)[0] == 401
             assert request(base, "/api/images", token=legacy_token)[0] == 200

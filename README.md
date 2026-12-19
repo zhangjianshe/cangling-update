@@ -187,6 +187,10 @@ curl -s 'http://localhost:5400/hostinfo?color=0'   # 无颜色
 
 两个 POST 都需要 `Idempotency-Key`。首次提交返回 HTTP 202 和 `status_url`。查询结果的 `status` 为 `succeeded`、`partial_success` 或 `failed` 时任务结束。打包成功后，将返回的 `tar_path` 传给分发接口。分发也可用 `"targets":{"mode":"selected","node_ids":["<节点 ID>"]}` 指定目标。分发详情包含逐节点状态和传输字节数。
 
+外部分发只从主节点的 TAR 导入，不访问镜像仓库。主节点和工作节点均通过 `k3s ctr -n k8s.io images list` 和 `images check` 核对引用、OCI 索引或对应平台的清单摘要及本地内容完整性。完全匹配时跳过导入，缺少可比摘要的 Docker TAR 会重新导入。传输或校验下载文件失败时自动重传一次。导入后若镜像尚未就绪，会等待同步并复查，必要时使用本地 TAR 再导入一次。
+
+新导入和已存在的目标镜像都会尝试设置 `io.cri-containerd.pinned=pinned`，以防 kubelet 自动回收。仍可手动删除旧版本以释放空间。防回收标签未能确认时，节点结果会包含 `warning`，不影响已确认的导入结果。主节点和工作节点都需要升级才能使用新逻辑。
+
 请求超时后，以同一幂等键和相同参数重试。补发失败节点时沿用原 TAR 路径，使用新幂等键并选择需要补发的节点。主节点重启会保留任务结果，并将尚未完成的操作标记为中断。损坏的任务记录会单独标记为恢复失败。
 
 工作节点使用 `--images-dir` 对应目录下的 `.image-api-staging` 暂存导出和下载的 TAR。同一节点的镜像写入按顺序执行，其他节点的传输和导入可以继续。

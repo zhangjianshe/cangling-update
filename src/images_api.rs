@@ -1,8 +1,10 @@
 //! Integration API for exporting and distributing image archives.
-use super::bundle::{Bundle, ImageDigests};
+#[path = "images_distribution.rs"]
+mod distribution;
+use super::bundle::{Bundle, ImageDigests, ImageTargets};
 use super::{
-    archive_response, download_to, hex_digest, import_tar, normalize_arch, runtime_image_report,
-    valid_image_reference, ImportStarted,
+    archive_response, download_to, hex_digest, import_tar, normalize_arch, valid_image_reference,
+    ImportStarted,
 };
 use crate::cluster::{load_or_create_node_id, server::list_cluster_nodes, Role, TOKEN_HEADER};
 use crate::{error::AppError, state::AppState};
@@ -12,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use distribution::{import_and_confirm, Outcome};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -63,6 +66,8 @@ struct ImportImages {
     size_bytes: u64,
     platform: String,
     images: ImageDigests,
+    #[serde(default)]
+    targets: ImageTargets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +169,8 @@ struct NodeProgress {
     total_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<Failure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
 }
 
 impl NodeProgress {
@@ -174,6 +181,7 @@ impl NodeProgress {
             received_bytes: None,
             total_bytes: None,
             error: None,
+            warning: None,
         }
     }
 
@@ -1048,13 +1056,9 @@ async fn distribute_bundle(
         .unwrap_or_else(|_| Err(Failure::new("NODE_TIMEOUT", "目标节点导入超时")));
         let node = &mut job.nodes[index];
         match result {
-            Ok(already_present) => {
-                node.status = if already_present {
-                    "already_present"
-                } else {
-                    "imported"
-                }
-                .into();
+            Ok(outcome) => {
+                node.status = outcome.status().into();
+                node.warning = outcome.warning;
                 node.error = None;
             }
             Err(error) => {
@@ -1075,7 +1079,7 @@ async fn distribute_node(
     index: usize,
     target: &Target,
     bundle: &Bundle,
-) -> Result<bool, Failure> {
+) -> Result<Outcome, Failure> {
     if !target.online {
         return Err(Failure::new("NODE_OFFLINE", "目标节点离线"));
     }
@@ -1086,10 +1090,11 @@ async fn distribute_node(
     let images = bundle
         .images_for(platform)
         .map_err(|error| Failure::new("INCOMPATIBLE_PLATFORM", error))?;
+    let targets = bundle.targets_for(platform);
     let Some(address) = &target.connection else {
         job.nodes[index].status = "importing".into();
         persist_job(state, job)?;
-        return import_and_confirm(state, &job.tar_path, platform, &images)
+        return import_and_confirm(state, &job.tar_path, platform, &targets)
             .await
             .map_err(|error| Failure::new("IMPORT_FAILED", error));
     };
@@ -1099,6 +1104,7 @@ async fn distribute_node(
         size_bytes: bundle.size_bytes,
         platform: platform.to_owned(),
         images,
+        targets,
     };
     let token = state.cluster.token.as_deref().unwrap_or_default();
     let payload =
@@ -1118,29 +1124,41 @@ async fn distribute_node(
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| Failure::new("IMPORT_FAILED", "目标节点未返回导入任务 ID"))?;
     let url = format!("http://{address}/api/cluster/images/jobs/{id}");
+    let mut poll_failures = 0;
     loop {
-        let (status, response) = crate::cluster::http::get_json(&url, token)
-            .await
-            .map_err(|error| Failure::new("NODE_UNREACHABLE", error))?;
-        if !status.is_success() {
-            return Err(Failure::new(
-                "IMPORT_FAILED",
-                format!("查询节点进度失败: HTTP {status}"),
-            ));
-        }
-        let progress: crate::progress::JobProgress = serde_json::from_value(response)
-            .map_err(|error| Failure::new("IMPORT_FAILED", error))?;
+        // A dropped progress response must not abandon an active download.
+        // Retry only the read, never submit a duplicate worker job.
+        let poll = tokio::time::timeout(Duration::from_secs(10), async {
+            let (status, response) = crate::cluster::http::get_json(&url, token).await?;
+            ensure!(status.is_success(), "查询节点进度失败: HTTP {status}");
+            Ok::<_, anyhow::Error>(serde_json::from_value::<crate::progress::JobProgress>(response)?)
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("查询节点进度超时")));
+        let progress = match poll {
+            Ok(progress) => {
+                poll_failures = 0;
+                progress
+            }
+            Err(error) if poll_failures < 3 => {
+                poll_failures += 1;
+                tracing::warn!(%error, %id, "将重试查询镜像分发进度");
+                tokio::time::sleep(Duration::from_secs(poll_failures)).await;
+                continue;
+            }
+            Err(error) => return Err(Failure::new("NODE_UNREACHABLE", error)),
+        };
         if progress.done {
             if let Some(error) = progress.error {
                 return Err(Failure::new("IMPORT_FAILED", error));
             }
-            let already_present = progress.message == "already_present";
-            if !already_present {
+            let outcome = Outcome::from_message(&progress.message);
+            if !outcome.skipped {
                 let node = &mut job.nodes[index];
                 node.received_bytes = Some(bundle.size_bytes);
                 node.total_bytes = Some(bundle.size_bytes);
             }
-            return Ok(already_present);
+            return Ok(outcome);
         }
         let previous = &job.nodes[index];
         let (status, received, total) = match progress.phase.as_str() {
@@ -1248,14 +1266,7 @@ async fn import_on_worker(
         )
         .await;
         match result {
-            Ok(Ok(skipped)) => state.jobs.finish_ok(
-                &id,
-                if skipped {
-                    "already_present"
-                } else {
-                    "imported"
-                },
-            ),
+            Ok(Ok(outcome)) => state.jobs.finish_ok(&id, &outcome.message()),
             Ok(Err(error)) => state.jobs.finish_err(&id, &error.to_string()),
             Err(_) => state.jobs.finish_err(&id, "目标节点下载或导入超时"),
         }
@@ -1270,54 +1281,54 @@ async fn import_worker_archive(
     id: &str,
     url: &str,
     request: ImportImages,
-) -> anyhow::Result<bool> {
-    if runtime_matches(&request.images).await? {
-        return Ok(true);
+) -> anyhow::Result<Outcome> {
+    // Older masters only send configuration IDs. Download the TAR in that
+    // case so that we can derive the actual containerd target digests.
+    if request.targets.keys().eq(request.images.keys()) {
+        if let Some(outcome) = distribution::reuse(state, &request.targets).await {
+            return Ok(outcome);
+        }
     }
     let temporary = StagedFile::on_image_disk(state, format!(".import-{id}.part")).await?;
     let token = state.cluster.token.as_deref().unwrap_or_default();
-    download_to(
-        url,
-        token,
-        &temporary.0,
-        Some((state.jobs.clone(), id.to_owned())),
-    )
-    .await?;
-    state.jobs.set(id, "verify", "校验下载的 TAR", 0, 0);
-    let bundle = read_bundle(&temporary.0)
-        .await
-        .map_err(|error| anyhow!(error.message))?;
-    ensure!(
-        bundle.size_bytes == request.size_bytes && bundle.sha256 == request.sha256,
-        "镜像 TAR 摘要或大小不一致"
-    );
+    let mut retries = 0;
+    let bundle = loop {
+        let transfer = async {
+            download_to(
+                url,
+                token,
+                &temporary.0,
+                Some((state.jobs.clone(), id.to_owned())),
+            )
+            .await?;
+            state.jobs.set(id, "verify", "校验下载的 TAR", 0, 0);
+            let bundle = read_bundle(&temporary.0)
+                .await
+                .map_err(|error| anyhow!(error.message))?;
+            ensure!(
+                bundle.size_bytes == request.size_bytes && bundle.sha256 == request.sha256,
+                "镜像 TAR 摘要或大小不一致"
+            );
+            Ok::<_, anyhow::Error>(bundle)
+        }
+        .await;
+        match transfer {
+            Ok(bundle) => break bundle,
+            Err(error) if retries < 1 => {
+                retries += 1;
+                tracing::warn!(%error, "将从主节点重新下载镜像包");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     ensure!(
         bundle.images_for(&request.platform)? == request.images,
         "镜像 TAR 清单不一致"
     );
     state.jobs.set(id, "import", "导入 K3s 镜像", 0, 0);
-    import_and_confirm(state, &temporary.0, &request.platform, &request.images).await
-}
-
-async fn runtime_matches(images: &ImageDigests) -> anyhow::Result<bool> {
-    let report = runtime_image_report().await?;
-    let rows = report["images"].as_array().context("K3s 未返回镜像清单")?;
-    Ok(images.iter().all(|(reference, digest)| {
-        rows.iter().any(|row| {
-            row["id"].as_str() == Some(digest)
-                && ["repoTags", "repoDigests"].iter().any(|field| {
-                    row[*field].as_array().is_some_and(|names| {
-                        names
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .any(|name| {
-                                name == reference
-                                    || canonical_image_name(name) == canonical_image_name(reference)
-                            })
-                    })
-                })
-        })
-    }))
+    let targets = bundle.targets_for(&request.platform);
+    import_and_confirm(state, &temporary.0, &request.platform, &targets).await
 }
 
 fn canonical_image_name(name: &str) -> (&str, &str, &str) {
@@ -1339,22 +1350,4 @@ fn canonical_image_name(name: &str) -> (&str, &str, &str) {
         .rsplit_once('/')
         .unwrap_or((default_namespace, repository));
     (registry, namespace, image)
-}
-
-async fn import_and_confirm(
-    state: &AppState,
-    path: &FsPath,
-    platform: &str,
-    images: &ImageDigests,
-) -> anyhow::Result<bool> {
-    let _guard = state.image_runtime_import_lock.lock().await;
-    if runtime_matches(images).await? {
-        return Ok(true);
-    }
-    import_tar(path, Some(platform)).await?;
-    ensure!(
-        runtime_matches(images).await?,
-        "K3s 运行时未确认所有预期镜像引用与摘要"
-    );
-    Ok(false)
 }

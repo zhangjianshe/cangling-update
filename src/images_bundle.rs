@@ -9,9 +9,19 @@ use std::path::Path;
 
 pub(super) type ImageDigests = BTreeMap<String, String>;
 
+// ctr reports an index or manifest digest, never the CRI configuration ID.
+// Docker-save archives may have no manifest digest until containerd imports them.
+pub(super) type ImageTargets = BTreeMap<String, Vec<String>>;
+
+struct PlatformImage {
+    config: String,
+    targets: Vec<String>,
+}
+
+type Platforms = BTreeMap<String, PlatformImage>;
+
 pub(super) struct Bundle {
-    // Reference -> platform -> configuration digest (the ID reported by CRI).
-    images: BTreeMap<String, ImageDigests>,
+    images: BTreeMap<String, Platforms>,
     pub size_bytes: u64,
     pub sha256: String,
 }
@@ -47,10 +57,19 @@ impl Bundle {
         self.images
             .iter()
             .map(|(reference, configs)| {
-                let config = configs
+                let image = configs
                     .get(platform)
                     .with_context(|| format!("镜像 {reference} 缺少 {platform} 的完整内容"))?;
-                Ok((reference.clone(), config.clone()))
+                Ok((reference.clone(), image.config.clone()))
+            })
+            .collect()
+    }
+
+    pub fn targets_for(&self, platform: &str) -> ImageTargets {
+        self.images
+            .iter()
+            .filter_map(|(name, platforms)| {
+                Some((name.clone(), platforms.get(platform)?.targets.clone()))
             })
             .collect()
     }
@@ -180,7 +199,7 @@ impl<'a> TarIndex<'a> {
         &mut self,
         desc: &Descriptor,
         depth: usize,
-        output: &mut ImageDigests,
+        output: &mut Platforms,
     ) -> Result<()> {
         ensure!(depth < 8, "OCI 索引嵌套过深");
         if !self.has_blob(desc)? {
@@ -210,14 +229,17 @@ impl<'a> TarIndex<'a> {
                 if let Some(config) = config {
                     output
                         .entry(format!("{}/{}", config.os, config.architecture))
-                        .or_insert(manifest.config.digest);
+                        .or_insert_with(|| PlatformImage {
+                            config: manifest.config.digest,
+                            targets: vec![desc.digest.clone()],
+                        });
                 }
             }
         }
         Ok(())
     }
 
-    fn images(&mut self) -> Result<BTreeMap<String, ImageDigests>> {
+    fn images(&mut self) -> Result<BTreeMap<String, Platforms>> {
         let mut images = BTreeMap::new();
         if self.entries.contains_key("index.json") {
             let index: Index = serde_json::from_slice(&self.bytes("index.json")?)?;
@@ -234,11 +256,16 @@ impl<'a> TarIndex<'a> {
                 else {
                     continue;
                 };
-                let mut platforms = ImageDigests::new();
+                let mut platforms = Platforms::new();
                 self.oci_platforms(&descriptor, 0, &mut platforms)?;
+                for image in platforms.values_mut() {
+                    if !image.targets.contains(&descriptor.digest) {
+                        image.targets.push(descriptor.digest.clone());
+                    }
+                }
                 images
                     .entry(reference.clone())
-                    .or_insert_with(ImageDigests::new)
+                    .or_insert_with(Platforms::new)
                     .extend(platforms);
             }
         }
@@ -260,10 +287,13 @@ impl<'a> TarIndex<'a> {
                 let platform = format!("{}/{}", config.os, config.architecture);
                 for tag in tags {
                     ensure!(super::valid_image_reference(&tag), "TAR 中的镜像引用无效");
-                    images
-                        .entry(tag)
-                        .or_insert_with(ImageDigests::new)
-                        .insert(platform.clone(), id.clone());
+                    images.entry(tag).or_insert_with(Platforms::new).insert(
+                        platform.clone(),
+                        PlatformImage {
+                            config: id.clone(),
+                            targets: Vec::new(),
+                        },
+                    );
                 }
             }
         }
